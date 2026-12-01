@@ -34,7 +34,6 @@ const bench_cache_path = bench_root ++ "/" ++ scan.cache_name;
 // ─── Stats ─────────────────────────────────────────────────────────────────
 
 const Stats = struct {
-    iters: u32,
     min_ns: u64,
     median_ns: u64,
     p99_ns: u64,
@@ -47,7 +46,6 @@ fn computeStats(samples: []u64) Stats {
     // Nearest-rank percentile, clamped to last index.
     const p99_idx = @min(n - 1, (n * 99 + 99) / 100);
     return .{
-        .iters = @intCast(n),
         .min_ns = samples[0],
         .median_ns = median,
         .p99_ns = samples[p99_idx],
@@ -290,7 +288,11 @@ fn runOnce(io: Io, allocator: std.mem.Allocator, exe_path: []const u8, env: *con
     if (child.stdout) |*f| drainPipe(io, allocator, f);
     if (child.stderr) |*f| drainPipe(io, allocator, f);
 
-    _ = try child.wait(io);
+    const term = try child.wait(io);
+    if (!term.success()) {
+        std.log.err("{s} {f}", .{ exe_path, term });
+        return error.BenchmarkChildFailed;
+    }
     return @intCast(start_ts.untilNow(io, .awake).nanoseconds);
 }
 
@@ -717,6 +719,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("  generating fixture: {s} ({d} files × {d} lines)...\n", .{ sz.name, sz.files, sz.lines });
         try out.flush();
 
+        defer Io.Dir.cwd().deleteTree(io, bench_root) catch {};
         const fixture_stats = try writeFixtures(io, sz.files, sz.lines, now_ms);
         const content = try loadFirstFixture(io, allocator);
 
@@ -749,9 +752,4 @@ pub fn main(init: std.process.Init) !void {
         try out.print("  saved baseline → {s}\n", .{baseline_path});
         try out.flush();
     }
-
-    // Cleanup fixtures.
-    var tmp = try Io.Dir.openDirAbsolute(io, "/tmp", .{ .iterate = false });
-    defer tmp.close(io);
-    tmp.deleteTree(io, "cc-statusline-bench") catch {};
 }
