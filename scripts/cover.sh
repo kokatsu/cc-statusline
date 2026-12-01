@@ -23,7 +23,7 @@ if [ "$OS" = "Linux" ]; then
   echo "=== Step 2: Patch DWARF (strip DW_LNCT_LLVM_source) ==="
   STRIP_DWARF=zig-out/bin/strip-dwarf
   if [ ! -x "$STRIP_DWARF" ]; then
-    zig build -Doptimize=ReleaseFast 2>&1 | grep -v "^$"
+    zig build -Doptimize=ReleaseFast
   fi
   "$STRIP_DWARF" "$BIN" "$PATCHED"
   chmod +x "$PATCHED"
