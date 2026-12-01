@@ -111,6 +111,14 @@ const CacheResult = struct {
     /// because a window nothing has been spent in yields a null block, and
     /// "no entries yet" must not read as "window unknown".
     window_end_ms: ?i64 = null,
+
+    fn scanAt(cached: CacheResult, now_ms: i64) ScanResult {
+        var result = cached.scan;
+        if (result.block) |block| {
+            if (now_ms >= block.end_ms) result.block = null;
+        }
+        return result;
+    }
 };
 
 // ============================================================
@@ -812,12 +820,14 @@ fn identifyActiveBlock(entries: []Snapshot, now_ms: i64) ?BlockInfo {
         }
     }
 
+    const block_end_ms = block_start_ms + block_duration_ms;
+    if (now_ms >= block_end_ms) return null;
+
     var block_cost: f64 = 0;
     for (entries[block_entry_start..]) |entry| {
         block_cost += entry.cost;
     }
 
-    const block_end_ms = block_start_ms + block_duration_ms;
     return .{
         .start_ms = block_start_ms,
         .end_ms = block_end_ms,
@@ -1187,7 +1197,7 @@ pub fn scanTranscripts(io: Io, env: *const std.process.Environ.Map, allocator: s
         if (plan.reuse_cache and cached.day_start_ms == day_start_ms) {
             const change = sessionFileChange(cached.files, fresh, projects_path, now_ms);
             if (change == .unchanged and now_s - cached.write_time_s <= cache_ttl_s) {
-                return .{ .scan = cached.scan, .files = cached.files };
+                return .{ .scan = cached.scanAt(now_ms), .files = cached.files };
             }
             if (change != .new_file and now_s - cached.last_full_scan_s <= file_list_ttl_s and cached.files.len > 0) {
                 if (diffScan(allocator, cached, now_ms, now_s, day_start_ms, cp)) |result| {
@@ -1301,7 +1311,7 @@ fn diffScan(allocator: mem.Allocator, cached: CacheResult, now_ms: i64, now_s: i
         changed = true;
     }
     var timer = PhaseTimer{ .timings = null };
-    const result = if (changed) aggregate(allocator, files, now_ms, day_start_ms, cached.window_end_ms, &timer) catch return null else cached.scan;
+    const result = if (changed) aggregate(allocator, files, now_ms, day_start_ms, cached.window_end_ms, &timer) catch return null else cached.scanAt(now_ms);
     writeCache(result, files, now_s, cached.last_full_scan_s, day_start_ms, cached.window_end_ms, cp);
     return .{ .scan = result, .files = files };
 }
@@ -2327,20 +2337,65 @@ test "identifyActiveBlock identical timestamps" {
     try std.testing.expectApproxEqAbs(expected, block.?.cost, 1e-10);
 }
 
-test "identifyActiveBlock exactly at block duration stays in block" {
+test "an entry exactly at the inferred block end belongs to the preceding block" {
     const base_ms: i64 = 1700000000 * 1000;
-    const floored_base = time.floorToHourMs(base_ms);
-    // Entry at exactly block_duration_ms from floored start → still in block (> not >=)
+    const end_ms = time.floorToHourMs(base_ms) + block_duration_ms;
     var entries = [_]Snapshot{
         .{ .timestamp_ms = base_ms, .cost = 1 },
-        .{ .timestamp_ms = floored_base + block_duration_ms, .cost = 2 },
+        .{ .timestamp_ms = end_ms, .cost = 2 },
+        .{ .timestamp_ms = end_ms + 1, .cost = 3 },
     };
-    const now_ms = floored_base + block_duration_ms + 60000;
-    const block = identifyActiveBlock(&entries, now_ms);
-    try std.testing.expect(block != null);
-    // Both entries should be in the same block since condition is `>`
-    const expected = entries[0].cost + entries[1].cost;
-    try std.testing.expectApproxEqAbs(expected, block.?.cost, 1e-10);
+    const next = identifyActiveBlock(&entries, end_ms + 1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(end_ms, next.start_ms);
+    try std.testing.expectEqual(3, next.cost);
+}
+
+test "inferred block expires on a full scan" {
+    try expectInferredBlockExpiry(.full);
+}
+
+test "inferred block expires on a cache hit" {
+    try expectInferredBlockExpiry(.hit);
+}
+
+test "inferred block expires on a diff scan without appends" {
+    try expectInferredBlockExpiry(.diff);
+}
+
+fn expectInferredBlockExpiry(path: enum { full, hit, diff }) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    try createTmpFile(try tree.path("projects/p/s.jsonl"),
+        \\{"timestamp":"2025-06-15T10:15:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":100000}}}
+        \\
+    );
+    var env: std.process.Environ.Map = .init(alloc);
+    try env.put("CLAUDE_CONFIG_DIR", tree.root);
+    const day = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
+    const end = day + 15 * 3600 * 1000;
+    const before = end - 1000;
+    const primed = if (path == .diff) before - cache_ttl_s * 1000 else before;
+    if (path == .diff) _ = scanTranscripts(io, &env, alloc, primed, day, null, &.{}).?;
+    const live = scanTranscripts(io, &env, alloc, before, day, null, &.{}).?.scan;
+    try std.testing.expectApproxEqAbs(0.30, live.today_cost, 1e-12);
+    const block = live.block orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(end, block.end_ms);
+    try std.testing.expectApproxEqAbs(0.30, block.cost, 1e-12);
+    try std.testing.expect(block.burn_rate_per_hr > 0);
+
+    if (path == .full) try tree.tmp.dir.deleteFile(io, cache_name);
+    const expired = scanTranscripts(io, &env, alloc, end, day, null, &.{}).?.scan;
+    try std.testing.expectEqual(live.today_cost, expired.today_cost);
+    try std.testing.expectEqual(@as(?BlockInfo, null), expired.block);
+
+    const cache = readCache(alloc, try tree.path(cache_name)).?;
+    try std.testing.expectEqual(@divFloor(if (path == .hit) before else end, 1000), cache.write_time_s);
+    try std.testing.expectEqual(@divFloor(if (path == .full) end else primed, 1000), cache.last_full_scan_s);
 }
 
 test "identifyActiveBlock reverse order input sorted correctly" {
