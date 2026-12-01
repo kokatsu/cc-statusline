@@ -100,8 +100,9 @@ the default and values above 254 are clamped.
 export CC_STATUSLINE_BRANCH_MAX=32   # default 24
 ```
 
-When `COLUMNS` is set, line 1 is measured and the cap is lowered step by step, then token
-counts, the bar, effort, branch, and session name are dropped in that order, until the line fits.
+When `COLUMNS` is set, the layout reserves four columns for Claude Code's spacing.
+An 80-column terminal leaves 76 columns for content. To fit line 1, the status line
+lowers the name cap, then drops token counts, the bar, effort, branch, and session name as needed.
 A long model or subagent name on a narrow terminal can still exceed the width once nothing is
 left to drop.
 
@@ -134,7 +135,8 @@ export CC_STATUSLINE_SHOW_CACHE=1
 It renders once Claude Code sends a `prompt_cache` object reporting `caching_observed: true`. The
 object needs Claude Code v2.1.251 or later and appears after the main conversation's first API
 response; `caching_observed` stays false while prompt caching is off or the provider doesn't report
-it, and the line stays hidden then. It is also dropped below 39 columns, where it no longer fits.
+it, and the line stays hidden then. The line needs 39 columns of content and is hidden on
+terminals narrower than 43 columns.
 
 The 💸 amount is what the next request would spend re-writing the cache if the prefix goes cold
 first — `recache_tokens_if_cold` at the model's cache-write rate for the active TTL. Like every

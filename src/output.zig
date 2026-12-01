@@ -60,8 +60,8 @@ pub const Theme = struct {
     bar_width: u8 = default_bar_width,
     /// How much rate-limit reset info to render (also sized from `COLUMNS`).
     reset_info: ResetInfo = .full,
-    /// Terminal width from `COLUMNS`; `planLine1` fits line 1 into it.
-    /// `null` (absent or unparseable) leaves line 1 unconstrained.
+    /// Available content width after Claude Code's side spacing.
+    /// `null` (absent or unparseable `COLUMNS`) leaves line 1 unconstrained.
     cols: ?u16 = null,
     /// Render the session name segment on line 1. `initTheme` enables it only
     /// when `CC_STATUSLINE_SHOW_SESSION=1`.
@@ -291,8 +291,8 @@ pub fn initTheme(env: *const std.process.Environ.Map) Theme {
             .branch_max = env.get("CC_STATUSLINE_BRANCH_MAX"),
         },
     );
-    // Unparseable COLUMNS leaves the full layout and an unconstrained line 1.
-    const cols = parseColumns(env.get("COLUMNS"));
+    // Claude Code uses four terminal columns for spacing around the status line.
+    const cols = if (parseColumns(env.get("COLUMNS"))) |width| width -| 4 else null;
     const layout: Layout = if (cols) |c| layoutForColumns(c) else .{ .bar_width = default_bar_width, .reset_info = .full };
     theme.bar_width = resolveBarWidth(layout.bar_width, env.get("CC_STATUSLINE_BAR_WIDTH"));
     theme.reset_info = layout.reset_info;
@@ -641,7 +641,7 @@ const RateLimitSlot = struct {
 };
 
 /// Line-1 rendering decisions produced by `planLine1`. Fields start at their
-/// richest setting and are degraded until the rendered line fits `COLUMNS`.
+/// richest setting and are degraded until the rendered line fits the available width.
 const Line1Plan = struct {
     bar_width: u8,
     name_cap: usize,
@@ -2265,9 +2265,14 @@ test "initTheme derives the layout from COLUMNS, full when unset or unparseable"
         .{ .columns = null, .bar_width = 10, .reset_info = .full, .cols = null },
         .{ .columns = "not-a-number", .bar_width = 10, .reset_info = .full, .cols = null },
         .{ .columns = "99999", .bar_width = 10, .reset_info = .full, .cols = null }, // overflow u16
-        .{ .columns = "120", .bar_width = 10, .reset_info = .full, .cols = 120 },
-        .{ .columns = "50", .bar_width = 0, .reset_info = .duration_only, .cols = 50 },
-        .{ .columns = "30", .bar_width = 0, .reset_info = .none, .cols = 30 },
+        .{ .columns = "89", .bar_width = 10, .reset_info = .full, .cols = 85 },
+        .{ .columns = "88", .bar_width = 8, .reset_info = .full, .cols = 84 },
+        .{ .columns = "43", .bar_width = 0, .reset_info = .duration_only, .cols = 39 },
+        .{ .columns = "42", .bar_width = 0, .reset_info = .none, .cols = 38 },
+        .{ .columns = "5", .bar_width = 0, .reset_info = .none, .cols = 1 },
+        .{ .columns = "4", .bar_width = 0, .reset_info = .none, .cols = 0 },
+        .{ .columns = "1", .bar_width = 0, .reset_info = .none, .cols = 0 },
+        .{ .columns = "0", .bar_width = 0, .reset_info = .none, .cols = 0 },
     };
     for (cases) |c| {
         if (c.columns) |v| try env.put("COLUMNS", v);
@@ -2275,6 +2280,37 @@ test "initTheme derives the layout from COLUMNS, full when unset or unparseable"
         try std.testing.expectEqual(c.bar_width, theme.bar_width);
         try std.testing.expectEqual(c.reset_info, theme.reset_info);
         try std.testing.expectEqual(c.cols, theme.cols);
+    }
+}
+
+test "printOutput leaves four terminal columns for Claude Code" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("CC_STATUSLINE_SHOW_SESSION", "1");
+    try env.put("CC_STATUSLINE_SHOW_COST", "0");
+
+    var info = worstCaseLine1Info("Sonnet 4.5", null);
+    const window = RateLimitWindow{ .used_percentage = 100, .resets_at_ms = (23 * 60 + 59) * ms_per_min };
+    info.rate_limit_5h = window;
+    info.rate_limit_7d = window;
+    const cases = [_]struct { columns: u16, spend: bool, rate_line_width: usize }{
+        .{ .columns = 80, .spend = false, .rate_line_width = 73 },
+        .{ .columns = 81, .spend = false, .rate_line_width = 77 },
+        .{ .columns = 131, .spend = true, .rate_line_width = 122 },
+        .{ .columns = 132, .spend = true, .rate_line_width = 128 },
+    };
+    for (cases) |case| {
+        var buf: [5]u8 = undefined;
+        try env.put("COLUMNS", try mem.print(&buf, "{d}", .{case.columns}));
+        info.rate_limit_spend = if (case.spend) window else null;
+        var aw: Writer.Allocating = .init(std.testing.allocator);
+        defer aw.deinit();
+        try printOutput(&aw.writer, initTheme(&env), info, null, 0, 0, worst_case_branch);
+        var lines = mem.splitScalar(u8, aw.writer.buffered(), '\n');
+        const model_line = lines.next().?;
+        try std.testing.expect(contains(model_line, "Sonnet 4.5"));
+        try std.testing.expect(displayWidth(model_line) <= case.columns - 4);
+        try std.testing.expectEqual(case.rate_line_width, displayWidth(lines.next().?));
     }
 }
 
@@ -2496,8 +2532,7 @@ fn worstCaseLine1Info(model: []const u8, agent: ?[]const u8) StdinInfo {
 
 const worst_case_branch = "feature/branch-that-is-really-long";
 
-/// Render the worst-case line 1 for `cols` and return it. Mirrors how
-/// `initTheme` derives the theme from `COLUMNS`.
+/// Render the worst-case line 1 for `cols` available content columns.
 fn renderWorstCaseLine1(aw: *Writer.Allocating, cols: u16, model: []const u8, agent: ?[]const u8) ![]const u8 {
     var theme = theme_default;
     const layout = layoutForColumns(cols);
