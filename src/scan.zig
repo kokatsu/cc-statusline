@@ -62,7 +62,7 @@ const scan_window_ms: i64 = 25 * 60 * 60 * 1000; // 25h: 24h + 1h margin for tim
 const cache_magic = [4]u8{ 'C', 'C', 'S', 'L' };
 // Bump on a rate or prefix-matching change too, not only a layout change: the
 // cache holds computed costs, which would otherwise keep the old rates.
-const cache_ver: u32 = 11;
+const cache_ver: u32 = 12;
 const file_list_ttl_s: i64 = 300;
 // Actual caches are ~tens of KB; cap at 1 MiB to fail fast on corruption.
 const cache_max_bytes: usize = 1 * 1024 * 1024;
@@ -129,6 +129,7 @@ pub const CachedFileEntry = struct {
     /// the scan saw first, so a session's transcript cost would move without
     /// any spend.
     lifetime_cost: f64 = 0,
+    /// Where the next diff resumes. A partial final record starts before file_size.
     parsed_size: i64,
     /// Newest entry timestamp counted for this file; 0 when no entry yet.
     last_entry_ts: i64 = 0,
@@ -255,49 +256,44 @@ fn jsonlReadBuf(tmp: std.mem.Allocator, fi_size: i64, stack_buf: []u8) []u8 {
 
 pub fn parseJsonlContent(allocator: std.mem.Allocator, dedup_alloc: std.mem.Allocator, content: []const u8, entries: *std.ArrayList(TranscriptEntry), seen: *DedupSet) void {
     var reader = std.Io.Reader.fixed(content);
-    parseJsonlReader(allocator, dedup_alloc, &reader, entries, seen);
+    _ = parseJsonlReader(allocator, dedup_alloc, &reader, entries, seen);
 }
 
-/// Lines exceeding the reader buffer capacity are spilled into a heap buffer
-/// so a single large transcript entry cannot silently disappear from cost totals.
+/// Returns the number of bytes through the last complete record in this read.
 pub fn parseJsonlReader(
     allocator: std.mem.Allocator,
     dedup_alloc: std.mem.Allocator,
     reader: *std.Io.Reader,
     entries: *std.ArrayList(TranscriptEntry),
     seen: *DedupSet,
-) void {
+) i64 {
     // Each reader call parses into a fresh entries list; the bump lets dedup
     // slots tell same-list duplicates (overwrite) from cross-list ones (skip).
     seen.gen +%= 1;
     seen.cross.clearRetainingCapacity();
+    var parsed: i64 = 0;
+    var spill: Io.Writer.Allocating = .init(allocator);
+    defer spill.deinit();
     while (true) {
-        const line_opt = reader.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => {
-                var aw: std.Io.Writer.Allocating = .init(allocator);
-                defer aw.deinit();
-                _ = reader.streamDelimiterEnding(&aw.writer, '\n') catch return;
-                _ = reader.discardDelimiterInclusive('\n') catch {};
-                handleLine(allocator, dedup_alloc, aw.written(), entries, seen);
-                continue;
+        const line = reader.takeDelimiterExclusive('\n') catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed => return parsed,
+            error.StreamTooLong => blk: {
+                spill.clearRetainingCapacity();
+                _ = reader.streamDelimiterEnding(&spill.writer, '\n') catch return parsed;
+                break :blk spill.written();
             },
-            error.ReadFailed => return,
         };
-        const line = line_opt orelse return;
-        handleLine(allocator, dedup_alloc, line, entries, seen);
+        // Both reader paths leave the newline buffered, or an empty buffer at EOF.
+        const has_newline = reader.bufferedLen() != 0;
+        if (!has_newline and !(std.json.validate(allocator, line) catch false)) return parsed;
+        if (mem.find(u8, line, usage_marker) != null) {
+            parseJsonlLine(allocator, dedup_alloc, line, entries, seen) catch {};
+        }
+        parsed += @intCast(line.len);
+        if (!has_newline) return parsed;
+        reader.toss(1);
+        parsed += 1;
     }
-}
-
-fn handleLine(
-    allocator: std.mem.Allocator,
-    dedup_alloc: std.mem.Allocator,
-    line: []const u8,
-    entries: *std.ArrayList(TranscriptEntry),
-    seen: *DedupSet,
-) void {
-    if (line.len == 0) return;
-    if (mem.find(u8, line, usage_marker) == null) return;
-    parseJsonlLine(allocator, dedup_alloc, line, entries, seen) catch {};
 }
 
 /// Hand-rolled SAX-style scanner for Claude transcript JSONL. Replaces
@@ -1321,7 +1317,7 @@ pub fn benchFullScanProfiled(
 
         ts = Io.Clock.awake.now(io);
         var file_entries: std.ArrayList(TranscriptEntry) = .empty;
-        parseJsonlReader(tmp, allocator, &reader.interface, &file_entries, &global_seen);
+        const parsed_size = parseJsonlReader(tmp, allocator, &reader.interface, &file_entries, &global_seen);
         timings[@backingInt(Phase.read_parse)] += @intCast(ts.untilNow(io, .awake).nanoseconds);
 
         ts = Io.Clock.awake.now(io);
@@ -1350,7 +1346,7 @@ pub fn benchFullScanProfiled(
             .file_size = fi.size,
             .per_file_cost = per_cost,
             .lifetime_cost = lifetime_cost,
-            .parsed_size = fi.size,
+            .parsed_size = parsed_size,
             .last_entry_ts = last_ts,
             .tail = buildTail(allocator, &.{}, &global_seen.cross, new_items),
         }) catch {};
@@ -1391,7 +1387,7 @@ pub fn parseFileLifetimeCost(io: Io, allocator: std.mem.Allocator, path: []const
     var reader = f.readerStreaming(io, &rbuf);
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     var seen: DedupSet = .empty;
-    parseJsonlReader(allocator, allocator, &reader.interface, &entries, &seen);
+    _ = parseJsonlReader(allocator, allocator, &reader.interface, &entries, &seen);
     // The parser ends quietly on a read error; a partial sum must not pass
     // for the file's cost.
     if (reader.err != null) return null;
@@ -1517,16 +1513,16 @@ fn diffScan(allocator: std.mem.Allocator, cached: CacheResult, now_ms: i64, now_
         if (changed.get(entry.path)) |ch| {
             var entries: std.ArrayList(TranscriptEntry) = .empty;
 
-            parse_file: {
-                var f = Io.Dir.openFileAbsolute(g_io, ch.path, .{}) catch break :parse_file;
+            const parsed_bytes = blk: {
+                var f = Io.Dir.openFileAbsolute(g_io, ch.path, .{}) catch return null;
                 defer f.close(g_io);
                 var rbuf: [jsonl_buf_size]u8 = undefined;
                 var reader = f.reader(g_io, &rbuf);
                 if (ch.parsed_size > 0) {
-                    reader.seekTo(@intCast(ch.parsed_size)) catch break :parse_file;
+                    reader.seekTo(@intCast(ch.parsed_size)) catch return null;
                 }
-                parseJsonlReader(allocator, allocator, &reader.interface, &entries, &global_seen);
-            }
+                break :blk parseJsonlReader(allocator, allocator, &reader.interface, &entries, &global_seen);
+            };
 
             // Appended lines regressing behind the file's newest counted entry
             // mean history was replayed (session rewind/branch) — duplicates
@@ -1583,7 +1579,7 @@ fn diffScan(allocator: std.mem.Allocator, cached: CacheResult, now_ms: i64, now_
                 .file_size = ch.file_size,
                 .per_file_cost = entry.per_file_cost + today_file_diff_cost,
                 .lifetime_cost = entry.lifetime_cost + lifetime_diff_cost,
-                .parsed_size = ch.file_size,
+                .parsed_size = ch.parsed_size + parsed_bytes,
                 .last_entry_ts = last_ts,
                 .tail = buildTail(allocator, entry.tail, &global_seen.cross, entries.items),
             }) catch continue;
@@ -1642,7 +1638,7 @@ fn fullScan(allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64
         var reader = f.readerStreaming(g_io, rbuf);
 
         var file_entries: std.ArrayList(TranscriptEntry) = .empty;
-        parseJsonlReader(tmp, allocator, &reader.interface, &file_entries, &global_seen);
+        const parsed_size = parseJsonlReader(tmp, allocator, &reader.interface, &file_entries, &global_seen);
 
         const start_idx = all_entries.items.len;
         for (file_entries.items) |entry| {
@@ -1665,7 +1661,7 @@ fn fullScan(allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64
             .file_size = fi.size,
             .per_file_cost = per_cost,
             .lifetime_cost = lifetime_cost,
-            .parsed_size = fi.size,
+            .parsed_size = parsed_size,
             .last_entry_ts = last_ts,
             .tail = buildTail(allocator, &.{}, &global_seen.cross, new_items),
         }) catch continue;
@@ -2155,14 +2151,14 @@ test "parseJsonlReader recovers lines exceeding the reader buffer" {
 
     var f = try Io.Dir.openFileAbsolute(std.testing.io, path, .{});
     defer f.close(std.testing.io);
-    // rbuf < line length (4096 padding) forces takeDelimiter into the
-    // StreamTooLong / heap-fallback path under test.
+    // Keep the reader buffer smaller than the line to exercise the spill path.
     var rbuf: [1024]u8 = undefined;
     var reader = f.readerStreaming(std.testing.io, &rbuf);
 
     var seen = DedupSet.empty;
     var entries: std.ArrayList(TranscriptEntry) = .empty;
-    parseJsonlReader(alloc, alloc, &reader.interface, &entries, &seen);
+    const parsed = parseJsonlReader(alloc, alloc, &reader.interface, &entries, &seen);
+    try std.testing.expectEqual(@as(i64, @intCast(line.len)), parsed);
 
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expectEqual(@as(i64, 100), entries.items[0].usage.input_tokens);
@@ -3017,6 +3013,60 @@ test "scanTranscripts rescans within the TTL when a fresh file grew" {
     const rescanned = scanTranscripts(std.testing.io, &env, alloc, now_ms, day_start_ms, null, &fresh) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectApproxEqAbs(2 * one, rescanned.scan.today_cost, 1e-12);
+}
+
+test "resume a partial JSONL line first seen by fullScan" {
+    try expectPartialLineResumed(.full);
+}
+
+test "resume a partial JSONL line first seen by diffScan" {
+    try expectPartialLineResumed(.diff);
+}
+
+fn expectPartialLineResumed(first_scan: enum { full, diff }) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/proj");
+    const projects = try tree.path("projects");
+    const path = try tree.path("projects/proj/session.jsonl");
+    const cp = try tree.path(cache_name);
+    var f = try Io.Dir.createFileAbsolute(io, path, .{});
+    defer f.close(io);
+
+    const day_start_ms = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
+    const now_ms = day_start_ms + 12 * 3600 * 1000;
+    const full_scan_ms = if (first_scan == .diff) now_ms - 1000 else now_ms;
+    var env: std.process.Environ.Map = .init(alloc);
+    try env.put("CLAUDE_CONFIG_DIR", tree.root);
+    const line =
+        \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":100000}}}
+    ;
+    try f.writeStreamingAll(io, line ++ "\n");
+    if (first_scan == .diff) {
+        _ = benchFullScan(io, alloc, projects, full_scan_ms, day_start_ms, cp);
+    }
+    const cut = line.len / 2;
+    try f.writeStreamingAll(io, line[0..cut]);
+    var fresh = [_]FileInfo{.{ .path = path, .size = statFileSize(path) }};
+    const partial = scanTranscripts(io, &env, alloc, now_ms, day_start_ms, null, &fresh).?;
+    try std.testing.expectApproxEqAbs(0.30, partial.scan.today_cost, 1e-12);
+    _ = scanTranscripts(io, &env, alloc, now_ms + 1000, day_start_ms, null, &fresh).?;
+    const idle = readCache(alloc, cp).?;
+    try std.testing.expectEqual(@divFloor(now_ms, 1000), idle.write_time_s);
+    const expected_full_s = @divFloor(full_scan_ms, 1000);
+    try std.testing.expectEqual(expected_full_s, idle.last_full_scan_s);
+
+    try f.writeStreamingAll(io, line[cut..] ++ "\n");
+    fresh[0].size = statFileSize(path);
+    const resumed = scanTranscripts(io, &env, alloc, now_ms + 2000, day_start_ms, null, &fresh).?;
+    try std.testing.expectEqual(expected_full_s, readCache(alloc, cp).?.last_full_scan_s);
+    const full = benchFullScan(io, alloc, projects, now_ms + 2000, day_start_ms, cp);
+    try std.testing.expectApproxEqAbs(0.60, full.today_cost, 1e-12);
+    try std.testing.expectApproxEqAbs(full.today_cost, resumed.scan.today_cost, 1e-12);
 }
 
 test "cache partial file entries truncated" {
