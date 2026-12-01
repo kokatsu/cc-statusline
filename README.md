@@ -54,7 +54,8 @@ Add to `~/.claude/settings.json`:
 
 ```json
 {
-  "statusline": {
+  "statusLine": {
+    "type": "command",
     "command": "/path/to/cc-statusline"
   }
 }
