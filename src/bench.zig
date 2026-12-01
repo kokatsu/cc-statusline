@@ -394,18 +394,16 @@ fn benchParseJsonl(allocator: std.mem.Allocator, io: Io, content: []const u8, it
     while (i < warmup_iters) : (i += 1) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        var entries: std.ArrayList(scan.TranscriptEntry) = .empty;
-        var seen: scan.DedupSet = .empty;
-        scan.parseJsonlContent(arena.allocator(), arena.allocator(), content, &entries, &seen);
+        var index = scan.FileIndex{};
+        scan.parseJsonlContent(arena.allocator(), content, &index);
     }
     i = 0;
     while (i < iters) : (i += 1) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        var entries: std.ArrayList(scan.TranscriptEntry) = .empty;
-        var seen: scan.DedupSet = .empty;
+        var index = scan.FileIndex{};
         const start_ts = Io.Clock.awake.now(io);
-        scan.parseJsonlContent(arena.allocator(), arena.allocator(), content, &entries, &seen);
+        scan.parseJsonlContent(arena.allocator(), content, &index);
         samples[i] = @intCast(start_ts.untilNow(io, .awake).nanoseconds);
     }
     return computeStats(samples);
@@ -552,8 +550,8 @@ fn phaseLabel(p: scan.Phase) []const u8 {
         .collect => "collectFiles",
         .open => "open+reader",
         .read_parse => "read+parse",
-        .copy => "entry copy",
-        .cost => "today cost sum",
+        .copy => "copy file index",
+        .cost => "dedup + today cost",
         .block => "computeBlock",
         .write_cache => "writeCache",
     };
