@@ -83,12 +83,18 @@ fn parseDigits(s: []const u8) ?i64 {
     return v;
 }
 
-pub fn computeLocalDayStartMs(now_ms: i64, utc_offset_s: i32) i64 {
-    const now_s = @divFloor(now_ms, @as(i64, 1000));
-    const offset_s: i64 = @intCast(utc_offset_s);
-    const local_s = now_s + offset_s;
-    const local_day_start_s = @divFloor(local_s, @as(i64, 86400)) * 86400;
-    return (local_day_start_s - offset_s) * 1000;
+pub const LocalDay = struct {
+    utc_offset_s: i32,
+    start_ms: i64,
+
+    fn fixed(now_s: i64, offset_s: i32) LocalDay {
+        const start_s = wallClockMidnight(now_s, offset_s) - offset_s;
+        return .{ .utc_offset_s = offset_s, .start_ms = start_s * 1000 };
+    }
+};
+
+fn wallClockMidnight(now_s: i64, offset_s: i32) i64 {
+    return @divFloor(now_s + offset_s, 86400) * 86400;
 }
 
 pub fn floorToHourMs(ms: i64) i64 {
@@ -100,30 +106,27 @@ pub fn floorToHourMs(ms: i64) i64 {
 // TZif parser (pure Zig, no libc dependency)
 // ============================================================
 
-/// Resolve the current UTC offset in seconds for the given epoch timestamp.
-/// Reads the TZ environment variable (via `env_map`) and parses TZif binary data.
-/// Falls back to POSIX fixed-offset TZ strings (e.g. "JST-9"), then
-/// /etc/localtime, then UTC (0) if nothing works.
-pub fn getUtcOffsetSeconds(io: Io, env_map: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_s: i64) i32 {
+/// Resolve the current UTC offset and the start of the local date from TZ,
+/// falling back to /etc/localtime and then UTC.
+pub fn getLocalDay(io: Io, env_map: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_s: i64) LocalDay {
     if (env_map.get("TZ")) |tz_raw| {
         const tz = if (tz_raw.len > 0 and tz_raw[0] == ':') tz_raw[1..] else tz_raw;
-        if (tz.len == 0 or mem.eql(u8, tz, "UTC") or mem.eql(u8, tz, "UTC0")) return 0;
+        if (tz.len == 0 or mem.eql(u8, tz, "UTC") or mem.eql(u8, tz, "UTC0")) return LocalDay.fixed(now_s, 0);
 
         if (tz.len > 0 and tz[0] == '/') {
-            if (readTzifOffset(io, allocator, tz, now_s)) |off| return off;
+            if (readTzifDay(io, allocator, tz, now_s)) |day| return day;
         }
 
         var buf: [256]u8 = undefined;
         const path = mem.print(&buf, "/usr/share/zoneinfo/{s}", .{tz}) catch null;
         if (path) |p| {
-            if (readTzifOffset(io, allocator, p, now_s)) |off| return off;
+            if (readTzifDay(io, allocator, p, now_s)) |day| return day;
         }
 
-        if (parsePosixTzFixed(tz)) |off| return off;
+        if (parsePosixTzFixed(tz)) |off| return LocalDay.fixed(now_s, off);
     }
 
-    if (readTzifOffset(io, allocator, "/etc/localtime", now_s)) |off| return off;
-    return 0;
+    return readTzifDay(io, allocator, "/etc/localtime", now_s) orelse LocalDay.fixed(now_s, 0);
 }
 
 /// Parse a POSIX TZ string with a fixed offset (e.g. "JST-9", "EST5", "<+0530>-5:30").
@@ -177,7 +180,7 @@ fn readUint(s: []const u8, pos: *usize) ?i32 {
     return std.fmt.parseInt(i32, s[start..pos.*], 10) catch null;
 }
 
-fn readTzifOffset(io: Io, allocator: std.mem.Allocator, path: []const u8, now_s: i64) ?i32 {
+fn readTzifDay(io: Io, allocator: std.mem.Allocator, path: []const u8, now_s: i64) ?LocalDay {
     const f = Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer f.close(io);
     var buf: [4096]u8 = undefined;
@@ -187,7 +190,7 @@ fn readTzifOffset(io: Io, allocator: std.mem.Allocator, path: []const u8, now_s:
     return parseTzif(data, now_s);
 }
 
-fn parseTzif(data: []const u8, now_s: i64) ?i32 {
+fn parseTzif(data: []const u8, now_s: i64) ?LocalDay {
     if (data.len < 44) return null;
     if (!mem.eql(u8, data[0..4], "TZif")) return null;
 
@@ -214,39 +217,55 @@ fn parseTzif(data: []const u8, now_s: i64) ?i32 {
     return parseTzifData(data[44..], v1_timecnt, v1_typecnt, now_s, false);
 }
 
-fn parseTzifData(data: []const u8, timecnt: u32, typecnt: u32, now_s: i64, is_64bit: bool) ?i32 {
+fn parseTzifData(data: []const u8, timecnt: u32, typecnt: u32, now_s: i64, is_64bit: bool) ?LocalDay {
     if (typecnt == 0) return null;
     const time_size: u32 = if (is_64bit) 8 else 4;
     const times_end = timecnt * time_size;
     const indices_end = times_end + timecnt;
-    const types_offset = indices_end;
+    if (data.len < indices_end + typecnt * 6) return null;
+    const indices = data[times_end..indices_end];
+    const types = data[indices_end..][0 .. typecnt * 6];
 
-    if (data.len < types_offset + typecnt * 6) return null;
-
-    var type_idx: u8 = 0;
-    if (timecnt > 0) {
-        var lo: u32 = 0;
-        var hi: u32 = timecnt;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const t = readTransitionTime(data, mid, is_64bit);
-            if (t <= now_s) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if (lo > 0) {
-            type_idx = data[times_end + lo - 1];
+    var lo: u32 = 0;
+    var hi: u32 = timecnt;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (readTransitionTime(data, mid, is_64bit) <= now_s) {
+            lo = mid + 1;
         } else {
-            type_idx = findFirstNonDstType(data[types_offset..], typecnt);
+            hi = mid;
         }
     }
 
-    if (type_idx >= typecnt) return null;
-    const type_off = types_offset + @as(u32, type_idx) * 6;
-    if (type_off + 4 > data.len) return null;
-    return mem.readInt(i32, data[type_off..][0..4], .big);
+    const offset = offsetInPeriod(indices, types, lo) orelse return null;
+    const midnight = wallClockMidnight(now_s, offset);
+    var start_s = midnight - offset;
+    // Walk back to the offset in effect at midnight. If the clock skipped
+    // midnight, the transition itself was the first instant of this date.
+    while (lo > 0) {
+        const transition = readTransitionTime(data, lo - 1, is_64bit);
+        if (transition < start_s) break;
+        lo -= 1;
+        const previous_offset = offsetInPeriod(indices, types, lo) orelse return null;
+        start_s = midnight - previous_offset;
+        if (start_s >= transition) {
+            start_s = transition;
+            break;
+        }
+    }
+    return .{ .utc_offset_s = offset, .start_ms = start_s * 1000 };
+}
+
+fn offsetInPeriod(indices: []const u8, types: []const u8, period: u32) ?i32 {
+    const typecnt: u32 = @intCast(types.len / 6);
+    const idx = if (period > 0)
+        indices[period - 1]
+    else if (indices.len == 0)
+        0
+    else
+        findFirstNonDstType(types, typecnt);
+    if (idx >= typecnt) return null;
+    return mem.readInt(i32, types[@as(usize, idx) * 6 ..][0..4], .big);
 }
 
 fn readTransitionTime(data: []const u8, idx: u32, is_64bit: bool) i64 {
@@ -369,48 +388,46 @@ test "floorToHourMs" {
     try std.testing.expectEqual(@as(i64, 0), floorToHourMs(0));
 }
 
-test "getUtcOffsetSeconds with an empty environment yields a plausible offset" {
+test "getLocalDay with an empty environment yields a plausible offset" {
     const now_s: i64 = std.Io.Clock.real.now(std.testing.io).toSeconds();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
-    const offset = getUtcOffsetSeconds(std.testing.io, &env, std.testing.allocator, now_s);
+    const offset = getLocalDay(std.testing.io, &env, std.testing.allocator, now_s).utc_offset_s;
     try std.testing.expect(offset >= -14 * 3600 and offset <= 14 * 3600);
 }
 
-test "getUtcOffsetSeconds honors a fixed-offset TZ" {
+test "getLocalDay honors a fixed-offset TZ" {
     var env: std.process.Environ.Map = .init(std.testing.allocator);
     defer env.deinit();
     try env.put("TZ", "JST-9");
-    try std.testing.expectEqual(@as(i32, 32400), getUtcOffsetSeconds(std.testing.io, &env, std.testing.allocator, 0));
+    try std.testing.expectEqual(LocalDay{ .utc_offset_s = 32400, .start_ms = -32400000 }, getLocalDay(std.testing.io, &env, std.testing.allocator, 0));
     try env.put("TZ", "UTC");
-    try std.testing.expectEqual(@as(i32, 0), getUtcOffsetSeconds(std.testing.io, &env, std.testing.allocator, 0));
+    try std.testing.expectEqual(LocalDay{ .utc_offset_s = 0, .start_ms = 0 }, getLocalDay(std.testing.io, &env, std.testing.allocator, 0));
 }
 
-test "computeLocalDayStartMs UTC" {
-    const now_ms: i64 = (daysFromCivil(2025, 6, 15) * 86400 + 12 * 3600 + 30 * 60) * 1000;
-    const day_start = computeLocalDayStartMs(now_ms, 0);
+test "fixed UTC day" {
+    const now_s = daysFromCivil(2025, 6, 15) * 86400 + 12 * 3600 + 30 * 60;
+    const day_start = LocalDay.fixed(now_s, 0).start_ms;
     const expected: i64 = daysFromCivil(2025, 6, 15) * 86400 * 1000;
     try std.testing.expectEqual(expected, day_start);
 }
 
-test "computeLocalDayStartMs JST +9h" {
-    const now_ms: i64 = (daysFromCivil(2025, 6, 15) * 86400 + 2 * 3600) * 1000;
-    const day_start = computeLocalDayStartMs(now_ms, 32400);
+test "fixed JST day" {
+    const now_s = daysFromCivil(2025, 6, 15) * 86400 + 2 * 3600;
+    const day_start = LocalDay.fixed(now_s, 32400).start_ms;
     const expected: i64 = (daysFromCivil(2025, 6, 14) * 86400 + 15 * 3600) * 1000;
     try std.testing.expectEqual(expected, day_start);
 }
 
-test "computeLocalDayStartMs EST -5h" {
-    const now_ms: i64 = (daysFromCivil(2025, 6, 15) * 86400 + 3 * 3600) * 1000;
-    const day_start = computeLocalDayStartMs(now_ms, -18000);
+test "fixed EST day" {
+    const now_s = daysFromCivil(2025, 6, 15) * 86400 + 3 * 3600;
+    const day_start = LocalDay.fixed(now_s, -18000).start_ms;
     const expected: i64 = (daysFromCivil(2025, 6, 14) * 86400 + 5 * 3600) * 1000;
     try std.testing.expectEqual(expected, day_start);
 }
 
-test "computeLocalDayStartMs result is multiple of 1000" {
-    const now_ms: i64 = (daysFromCivil(2025, 6, 15) * 86400 + 12 * 3600) * 1000 + 500;
-    const day_start = computeLocalDayStartMs(now_ms, 32400);
-    try std.testing.expectEqual(@as(i64, 0), @mod(day_start, 1000));
+test "fixed UTC day before the epoch" {
+    try std.testing.expectEqual(-86400000, LocalDay.fixed(-1, 0).start_ms);
 }
 
 // --- parseIso8601ToMs edge cases ---
@@ -558,23 +575,21 @@ test "parseTzif v2 fixed offset" {
     pos += 6;
     @memcpy(buf[pos..][0..4], &v1_abbr);
 
-    const offset = parseTzif(&buf, 1700000000);
-    try std.testing.expect(offset != null);
-    try std.testing.expectEqual(@as(i32, 32400), offset.?);
+    try std.testing.expectEqual(LocalDay.fixed(1700000000, 32400), parseTzif(&buf, 1700000000).?);
 }
 
 test "parseTzif invalid data" {
-    try std.testing.expectEqual(@as(?i32, null), parseTzif("", 0));
-    try std.testing.expectEqual(@as(?i32, null), parseTzif("short", 0));
+    try std.testing.expectEqual(@as(?LocalDay, null), parseTzif("", 0));
+    try std.testing.expectEqual(@as(?LocalDay, null), parseTzif("short", 0));
     var bad: [44]u8 = @splat(0);
     @memcpy(bad[0..4], "NOPE");
-    try std.testing.expectEqual(@as(?i32, null), parseTzif(&bad, 0));
+    try std.testing.expectEqual(@as(?LocalDay, null), parseTzif(&bad, 0));
 }
 
 test "parseTzif reads /etc/localtime" {
     const now_s: i64 = std.Io.Clock.real.now(std.testing.io).toSeconds();
-    if (readTzifOffset(std.testing.io, std.testing.allocator, "/etc/localtime", now_s)) |offset| {
-        try std.testing.expect(offset >= -14 * 3600 and offset <= 14 * 3600);
+    if (readTzifDay(std.testing.io, std.testing.allocator, "/etc/localtime", now_s)) |day| {
+        try std.testing.expect(day.utc_offset_s >= -14 * 3600 and day.utc_offset_s <= 14 * 3600);
     }
 }
 
@@ -591,9 +606,7 @@ test "parseTzif v1 format" {
     data[49] = 0;
     @memcpy(data[50..54], "CET\x00");
 
-    const offset = parseTzif(&data, 1700000000);
-    try std.testing.expect(offset != null);
-    try std.testing.expectEqual(@as(i32, 3600), offset.?);
+    try std.testing.expectEqual(LocalDay.fixed(1700000000, 3600), parseTzif(&data, 1700000000).?);
 }
 
 test "parseTzifData with transition table" {
@@ -614,9 +627,38 @@ test "parseTzifData with transition table" {
     data[20] = 1;
     data[21] = 0;
 
-    try std.testing.expectEqual(@as(?i32, 0), parseTzifData(&data, timecnt, typecnt, 500, false));
-    try std.testing.expectEqual(@as(?i32, 3600), parseTzifData(&data, timecnt, typecnt, 1500, false));
-    try std.testing.expectEqual(@as(?i32, 0), parseTzifData(&data, timecnt, typecnt, 3000, false));
+    try std.testing.expectEqual(LocalDay{ .utc_offset_s = 0, .start_ms = 0 }, parseTzifData(&data, timecnt, typecnt, 500, false).?);
+    try std.testing.expectEqual(LocalDay{ .utc_offset_s = 3600, .start_ms = 0 }, parseTzifData(&data, timecnt, typecnt, 1500, false).?);
+    try std.testing.expectEqual(LocalDay{ .utc_offset_s = 0, .start_ms = 0 }, parseTzifData(&data, timecnt, typecnt, 3000, false).?);
+}
+
+test "local day starts at standard-time midnight on a spring-forward day" {
+    try expectTransitionDay(-5, -4, 7, 5);
+}
+
+test "local day starts at daylight-time midnight on a fall-back day" {
+    try expectTransitionDay(-4, -5, 6, 4);
+}
+
+test "local day starts at the transition when midnight is skipped" {
+    try expectTransitionDay(-5, -4, 5, 5);
+}
+
+test "local day starts at the first midnight when midnight repeats" {
+    try expectTransitionDay(-4, -5, 5, 4);
+}
+
+fn expectTransitionDay(offset_before_h: i32, offset_after_h: i32, transition_utc_h: i32, midnight_utc_h: i32) !void {
+    // One 32-bit transition, its type index, and two six-byte offset records.
+    var data: [4 + 1 + 2 * 6]u8 = @splat(0);
+    mem.writeInt(i32, data[0..4], transition_utc_h * 3600, .big);
+    data[4] = 1;
+    mem.writeInt(i32, data[5..9], offset_before_h * 3600, .big);
+    mem.writeInt(i32, data[11..15], offset_after_h * 3600, .big);
+    const now_s = 17 * 3600;
+    const day = parseTzifData(&data, 1, 2, now_s, false).?;
+    try std.testing.expectEqual(offset_after_h * 3600, day.utc_offset_s);
+    try std.testing.expectEqual(@as(i64, midnight_utc_h) * 3600 * 1000, day.start_ms);
 }
 
 test "findFirstNonDstType first type is non-DST" {

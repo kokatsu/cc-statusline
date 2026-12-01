@@ -259,19 +259,17 @@ fn mainImpl(init: std.process.Init) !void {
     const stdin_info = parseStdin(allocator, stdin_data);
 
     const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
-    const now_s = @divFloor(now_ms, @as(i64, 1000));
-    const utc_offset_s = time.getUtcOffsetSeconds(io, init.environ_map, allocator, now_s);
-    const day_start_ms = time.computeLocalDayStartMs(now_ms, utc_offset_s);
+    const day = time.getLocalDay(io, init.environ_map, allocator, @divFloor(now_ms, 1000));
 
     // Scan transcripts (or use cache)
     const resets_at_ms: ?i64 = if (stdin_info.rate_limit_5h) |rl| rl.resets_at_ms else null;
     const session_files = if (stdin_info.transcript_path) |path| unlogged.sessionFiles(io, allocator, path) else &.{};
-    const scan_output = scan.scanTranscripts(io, init.environ_map, allocator, now_ms, day_start_ms, resets_at_ms, session_files);
+    const scan_output = scan.scanTranscripts(io, init.environ_map, allocator, now_ms, day.start_ms, resets_at_ms, session_files);
     const config_dir = scan.getConfigDir(allocator, init.environ_map) catch null;
     const scan_result: ?types.ScanResult = if (scan_output) |o| blk: {
         const dir = config_dir orelse break :blk o.scan;
         if (sessionOf(stdin_info)) |s| unlogged.record(io, allocator, dir, s.id, s.transcript_path, s.cost, session_files, o.files, now_ms);
-        break :blk unlogged.withUnlogged(io, allocator, dir, o.scan, now_ms, day_start_ms);
+        break :blk unlogged.withUnlogged(io, allocator, dir, o.scan, now_ms, day.start_ms);
     } else null;
 
     // Resolve git branch
@@ -280,7 +278,7 @@ fn mainImpl(init: std.process.Init) !void {
 
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buf);
-    try output.printOutput(&writer.interface, theme, stdin_info, scan_result, now_ms, utc_offset_s, git_branch);
+    try output.printOutput(&writer.interface, theme, stdin_info, scan_result, now_ms, day.utc_offset_s, git_branch);
     try writer.interface.flush();
 }
 
