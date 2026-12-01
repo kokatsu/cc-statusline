@@ -97,7 +97,11 @@ fn parseStdin(allocator: std.mem.Allocator, data: []const u8) StdinInfo {
     }
     if (root.get("session_id")) |v| info.session_id = getStr(v);
     if (root.get("session_name")) |v| info.session_name = getStr(v);
-    if (root.get("transcript_path")) |v| info.transcript_path = getStr(v);
+    if (root.get("transcript_path")) |v| {
+        if (getStr(v)) |path| {
+            if (Io.Dir.path.isAbsolute(path)) info.transcript_path = path;
+        }
+    }
     if (root.get("cwd")) |v| info.cwd = getStr(v);
 
     // Parse rate_limits (added in Claude Code v2.1.80)
@@ -261,15 +265,12 @@ fn mainImpl(init: std.process.Init) !void {
 
     // Scan transcripts (or use cache)
     const resets_at_ms: ?i64 = if (stdin_info.rate_limit_5h) |rl| rl.resets_at_ms else null;
-    // Only a call carrying the full session identity can record unlogged
-    // cost; its files are passed to the scan so their costs are current.
-    const session = sessionOf(stdin_info);
-    const session_files = if (session) |s| unlogged.sessionFiles(io, allocator, s.transcript_path) else &.{};
+    const session_files = if (stdin_info.transcript_path) |path| unlogged.sessionFiles(io, allocator, path) else &.{};
     const scan_output = scan.scanTranscripts(io, init.environ_map, allocator, now_ms, day_start_ms, resets_at_ms, session_files);
     const config_dir = scan.getConfigDir(allocator, init.environ_map) catch null;
     const scan_result: ?types.ScanResult = if (scan_output) |o| blk: {
         const dir = config_dir orelse break :blk o.scan;
-        if (session) |s| unlogged.record(io, allocator, dir, s.id, s.transcript_path, s.cost, session_files, o.files, now_ms);
+        if (sessionOf(stdin_info)) |s| unlogged.record(io, allocator, dir, s.id, s.transcript_path, s.cost, session_files, o.files, now_ms);
         break :blk unlogged.withUnlogged(io, allocator, dir, o.scan, now_ms, day_start_ms);
     } else null;
 

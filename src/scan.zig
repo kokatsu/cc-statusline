@@ -188,13 +188,16 @@ fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *
         } else if (entry.kind == .file and mem.endsWith(u8, entry.name, ".jsonl")) {
             const stat = dir.statFile(g_io, entry.name, .{}) catch continue;
 
-            const mtime_ms: i64 = @intCast(@divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms));
-            if (mtime_ms < cutoff_ms) continue;
+            if (!isRecentLog(stat, cutoff_ms)) continue;
 
             const abs_path = allocator.print("{s}/{s}", .{ dir_path, entry.name }) catch continue;
             files.append(allocator, .{ .path = abs_path, .size = @intCast(stat.size) }) catch continue;
         }
     }
+}
+
+fn isRecentLog(stat: Io.File.Stat, cutoff_ms: i64) bool {
+    return stat.kind == .file and stat.mtime.nanoseconds >= @as(i96, cutoff_ms) * std.time.ns_per_ms;
 }
 
 /// Reader buffer sized so a typical transcript reads in a single syscall:
@@ -1167,28 +1170,26 @@ fn planWindow(cached_window_ms: ?i64, resets_at_ms: ?i64, now_ms: i64) WindowPla
     };
 }
 
-/// `fresh` lists files whose cached entries must match their current size,
-/// even within the cache TTL; any that differ force a rescan.
+/// Active session files can invalidate the cached result or file list before its TTL.
 pub fn scanTranscripts(io: Io, env: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_ms: i64, day_start_ms: i64, resets_at_ms: ?i64, fresh: []const FileInfo) ?ScanOutput {
     g_io = io;
     const config_dir = getConfigDir(allocator, env) catch return null;
-    const projects_path = allocator.print("{s}/projects", .{config_dir}) catch return null;
+    const projects_path = Io.Dir.path.join(allocator, &.{ config_dir, "projects" }) catch return null;
     const cp = allocator.print("{s}/{s}", .{ config_dir, cache_name }) catch return null;
     const now_s = @divFloor(now_ms, @as(i64, 1000));
 
     var reset_ms = resets_at_ms;
 
-    // Try cache — TTL check before any I/O
     if (readCache(allocator, cp)) |cached| {
         const plan = planWindow(cached.window_end_ms, resets_at_ms, now_ms);
         reset_ms = plan.reset_ms;
 
         if (plan.reuse_cache and cached.day_start_ms == day_start_ms) {
-            if (now_s - cached.write_time_s <= cache_ttl_s and !anyTrackedSizeDiffers(cached.files, fresh)) {
+            const change = sessionFileChange(cached.files, fresh, projects_path, now_ms);
+            if (change == .unchanged and now_s - cached.write_time_s <= cache_ttl_s) {
                 return .{ .scan = cached.scan, .files = cached.files };
             }
-            // TTL expired, but file list is still fresh — try stat-only diff
-            if (now_s - cached.last_full_scan_s <= file_list_ttl_s and cached.files.len > 0) {
+            if (change != .new_file and now_s - cached.last_full_scan_s <= file_list_ttl_s and cached.files.len > 0) {
                 if (diffScan(allocator, cached, now_ms, now_s, day_start_ms, cp)) |result| {
                     return result;
                 }
@@ -1199,18 +1200,46 @@ pub fn scanTranscripts(io: Io, env: *const std.process.Environ.Map, allocator: s
     return fullScan(allocator, projects_path, now_ms, now_s, day_start_ms, reset_ms, cp, null);
 }
 
-/// Files absent from `files` are not compared: a scan cannot pick them up
-/// before the next full scan anyway.
-fn anyTrackedSizeDiffers(files: []const CachedFileEntry, current: []const FileInfo) bool {
+const SessionFileChange = enum { unchanged, resized, new_file };
+
+fn sessionFileChange(files: []const CachedFileEntry, current: []const FileInfo, projects_path: []const u8, now_ms: i64) SessionFileChange {
+    var change: SessionFileChange = .unchanged;
     for (current) |c| {
-        for (files) |f| {
-            if (mem.eql(u8, f.path, c.path)) {
-                if (f.file_size != c.size) return true;
-                break;
-            }
+        if (findCachedFile(files, c.path)) |f| {
+            if (f.file_size != c.size) change = .resized;
+        } else if (isDiscoverableTranscript(projects_path, c.path, now_ms)) {
+            return .new_file;
         }
     }
-    return false;
+    return change;
+}
+
+fn findCachedFile(files: []const CachedFileEntry, path: []const u8) ?CachedFileEntry {
+    for (files) |f| {
+        if (mem.eql(u8, f.path, path)) return f;
+    }
+    return null;
+}
+
+/// Mirror project discovery for one reported path. Old subagent logs still
+/// contribute to session lifetime cost but must not trigger a full scan on every render.
+fn isDiscoverableTranscript(projects_path: []const u8, path: []const u8, now_ms: i64) bool {
+    const suffix = mem.cutPrefix(u8, path, projects_path) orelse return false;
+    const relative = mem.cutPrefix(u8, suffix, "/") orelse return false;
+    if (!mem.endsWith(u8, relative, ".jsonl") or mem.findScalar(u8, relative, '/') == null) return false;
+    var dir = Io.Dir.openDirAbsolute(g_io, projects_path, .{}) catch return false;
+    defer dir.close(g_io);
+    var parts = mem.splitScalar(u8, relative, '/');
+    var name = parts.next().?;
+    while (parts.next()) |next| {
+        if (name.len == 0 or mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) return false;
+        const child = dir.openDir(g_io, name, .{ .follow_symlinks = false }) catch return false;
+        dir.close(g_io);
+        dir = child;
+        name = next;
+    }
+    const stat = dir.statFile(g_io, name, .{ .follow_symlinks = false }) catch return false;
+    return isRecentLog(stat, now_ms - scan_window_ms);
 }
 
 pub const FileIndex = struct {
@@ -2436,15 +2465,6 @@ test "fullScan today cost counts entries from the day start on and prices unknow
     try std.testing.expectApproxEqAbs(2 * one, result.today_cost, 1e-10);
 }
 
-// --- parseCacheBytes corruption ---
-
-fn findCachedFile(files: []const CachedFileEntry, path: []const u8) ?CachedFileEntry {
-    for (files) |f| {
-        if (mem.eql(u8, f.path, path)) return f;
-    }
-    return null;
-}
-
 test "fullScan lifetime_cost spans past days and dedups within the file only" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2765,6 +2785,88 @@ test "scanTranscripts rescans within the TTL when a fresh file grew" {
     const rescanned = scanTranscripts(std.testing.io, &env, alloc, now_ms, day_start_ms, null, &fresh) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectApproxEqAbs(2 * one, rescanned.scan.today_cost, 1e-12);
+}
+
+test "scanTranscripts picks up a new session file before either cache TTL expires" {
+    try expectNewFileDiscovered(1);
+}
+
+test "scanTranscripts picks up a new session file after the result TTL expires" {
+    try expectNewFileDiscovered(cache_ttl_s + 1);
+}
+
+test "session files outside scan scope do not invalidate an empty cache" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    try tree.tmp.dir.createDirPath(io, "projects-other/p");
+    const old = try tree.path("projects/p/old.jsonl");
+    const outside = try tree.path("projects-other/p/log.jsonl");
+    try createTmpFile(outside, "");
+    var f = try Io.Dir.createFileAbsolute(io, old, .{});
+    defer f.close(io);
+    try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = .zero } });
+    try tree.tmp.dir.symLink(io, outside, "projects/p/link.jsonl", .{});
+    try tree.tmp.dir.symLink(io, "../projects-other/p", "projects/link", .{ .is_directory = true });
+    const fresh = [_]FileInfo{
+        .{ .path = old, .size = 0 },
+        .{ .path = outside, .size = 0 },
+        .{ .path = try tree.path("projects/p/link.jsonl"), .size = 0 },
+        .{ .path = try tree.path("projects/link/log.jsonl"), .size = 0 },
+    };
+    var env: std.process.Environ.Map = .init(alloc);
+    try env.put("CLAUDE_CONFIG_DIR", tree.root);
+    const now = Io.Clock.real.now(io).toMilliseconds();
+    const initial = scanTranscripts(io, &env, alloc, now, 0, null, &.{}).?;
+    try std.testing.expectEqual(0, initial.files.len);
+    const hit = scanTranscripts(io, &env, alloc, now + 1000, 0, null, &fresh).?;
+    try std.testing.expectEqual(0, hit.files.len);
+    try std.testing.expectEqual(@divFloor(now, 1000), readCache(alloc, try tree.path(cache_name)).?.write_time_s);
+}
+
+fn expectNewFileDiscovered(elapsed_s: i64) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    const session = try tree.path("projects/p/s.jsonl");
+    const agent = try tree.path("projects/p/s/subagents/a.jsonl");
+    const cp = try tree.path(cache_name);
+    var env: std.process.Environ.Map = .init(alloc);
+    try env.put("CLAUDE_CONFIG_DIR", tree.root);
+    const line =
+        \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":100000}}}
+    ++ "\n";
+    const day = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
+    const start = day + 12 * 3600 * 1000;
+    const now = start + elapsed_s * 1000;
+    try createTmpFile(session, line);
+    const first = scanTranscripts(io, &env, alloc, start, day, null, &.{}).?;
+    try std.testing.expectApproxEqAbs(0.30, first.scan.today_cost, 1e-12);
+
+    const session_grew = elapsed_s > cache_ttl_s;
+    if (session_grew) try createTmpFile(session, line ++ line);
+    try tree.tmp.dir.createDirPath(io, "projects/p/s/subagents");
+    try createTmpFile(agent, line);
+    const fresh = [_]FileInfo{
+        .{ .path = session, .size = statFileSize(session) },
+        .{ .path = agent, .size = statFileSize(agent) },
+    };
+    const updated = scanTranscripts(io, &env, alloc, now, day, null, &fresh).?;
+    const expected: f64 = if (session_grew) 0.90 else 0.60;
+    try std.testing.expectApproxEqAbs(expected, updated.scan.today_cost, 1e-12);
+    try std.testing.expectApproxEqAbs(expected, updated.scan.block.?.cost, 1e-12);
+    try std.testing.expectApproxEqAbs(0.30, findCachedFile(updated.files, agent).?.lifetime_cost, 1e-12);
+
+    _ = scanTranscripts(io, &env, alloc, now + 1000, day, null, &fresh).?;
+    try std.testing.expectEqual(@divFloor(now, 1000), readCache(alloc, cp).?.write_time_s);
 }
 
 test "resume a partial JSONL line first seen by fullScan" {

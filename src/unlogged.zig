@@ -178,9 +178,8 @@ const TranscriptCost = struct {
 
 /// Lifetime cost of each session file, preferring the cheapest source that
 /// is current: the scan's list, then the value remembered at the same size,
-/// then a full parse. The list holds only files modified in the last 25h and
-/// misses files created since the last full scan; a file that dropped out
-/// has not changed for 25h, so its remembered value still holds. Files
+/// then a full parse. Older files can drop out of the scan's 25h window
+/// while their usage still counts toward the session's lifetime total. Files
 /// remembered but gone from disk keep counting: their requests stay in the
 /// session total. Fails rather than return a partial sum.
 fn transcriptCost(
