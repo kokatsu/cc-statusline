@@ -338,14 +338,14 @@ fn benchFullScan(allocator: std.mem.Allocator, io: Io, projects_path: []const u8
     while (i < warmup_iters) : (i += 1) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        _ = scan.benchFullScan(io, arena.allocator(), projects_path, now_ms, day_start_ms, bench_cache_path);
+        _ = try scan.benchFullScan(io, arena.allocator(), projects_path, now_ms, day_start_ms, bench_cache_path);
     }
     i = 0;
     while (i < iters) : (i += 1) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const start_ts = Io.Clock.awake.now(io);
-        _ = scan.benchFullScan(io, arena.allocator(), projects_path, now_ms, day_start_ms, bench_cache_path);
+        _ = try scan.benchFullScan(io, arena.allocator(), projects_path, now_ms, day_start_ms, bench_cache_path);
         samples[i] = @intCast(start_ts.untilNow(io, .awake).nanoseconds);
     }
     return computeStats(samples);
@@ -370,14 +370,14 @@ fn benchFullScanProfiled(allocator: std.mem.Allocator, io: Io, projects_path: []
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var t: scan.PhaseTimings = @splat(0);
-        _ = scan.benchFullScanProfiled(io, arena.allocator(), projects_path, now_ms, day_start_ms, &t, bench_cache_path);
+        _ = try scan.benchFullScanProfiled(io, arena.allocator(), projects_path, now_ms, day_start_ms, &t, bench_cache_path);
     }
     i = 0;
     while (i < iters) : (i += 1) {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var t: scan.PhaseTimings = @splat(0);
-        _ = scan.benchFullScanProfiled(io, arena.allocator(), projects_path, now_ms, day_start_ms, &t, bench_cache_path);
+        _ = try scan.benchFullScanProfiled(io, arena.allocator(), projects_path, now_ms, day_start_ms, &t, bench_cache_path);
         for (&samples, t) |*s, ns| s.*[i] = ns;
     }
 
@@ -397,7 +397,7 @@ fn benchParseJsonl(allocator: std.mem.Allocator, io: Io, content: []const u8, it
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var index = scan.FileIndex{};
-        scan.parseJsonlContent(arena.allocator(), content, &index);
+        try scan.parseJsonlContent(arena.allocator(), content, &index);
     }
     i = 0;
     while (i < iters) : (i += 1) {
@@ -405,7 +405,7 @@ fn benchParseJsonl(allocator: std.mem.Allocator, io: Io, content: []const u8, it
         defer arena.deinit();
         var index = scan.FileIndex{};
         const start_ts = Io.Clock.awake.now(io);
-        scan.parseJsonlContent(arena.allocator(), content, &index);
+        try scan.parseJsonlContent(arena.allocator(), content, &index);
         samples[i] = @intCast(start_ts.untilNow(io, .awake).nanoseconds);
     }
     return computeStats(samples);

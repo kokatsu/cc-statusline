@@ -77,6 +77,8 @@ pub const StdinInfo = struct {
     /// Session cumulative API cost. Unlike the transcript-derived costs, it
     /// includes requests the transcript never records (agent hooks).
     session_cost: ?f64 = null,
+    cost_duration_ms: ?i64 = null,
+    session_start_hook: bool = false,
     effort_level: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     rate_limit_5h: ?RateLimitWindow = null,

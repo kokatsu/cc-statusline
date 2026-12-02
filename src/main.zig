@@ -7,6 +7,7 @@ const scan = @import("scan.zig");
 const time = @import("time.zig");
 const types = @import("types.zig");
 const unlogged = @import("unlogged.zig");
+const CostView = @import("cost_sync.zig").View;
 const ju = @import("json_util.zig");
 const TestTree = @import("test_tree.zig").TestTree;
 
@@ -80,7 +81,15 @@ fn parseStdin(allocator: std.mem.Allocator, data: []const u8) StdinInfo {
     }
     if (getObjField(root, "cost")) |cost| {
         if (cost.get("total_cost_usd")) |usd| info.session_cost = getF64(usd);
+        // Remote sessions can supply a remote cost alongside a local duration.
+        if (!root.contains("remote")) {
+            if (cost.get("total_duration_ms")) |duration| {
+                if (duration == .integer and duration.integer >= 0) info.cost_duration_ms = duration.integer;
+            }
+        }
     }
+    if (root.get("hook_event_name")) |event|
+        info.session_start_hook = mem.eql(u8, getStr(event) orelse "", "SessionStart");
     if (getObjField(root, "context_window")) |ctx| {
         if (ctx.get("used_percentage")) |pct| info.context_pct = getF64(pct);
         if (ctx.get("context_window_size")) |sz| info.context_window_size = getI64(sz);
@@ -129,18 +138,17 @@ fn parseStdin(allocator: std.mem.Allocator, data: []const u8) StdinInfo {
 }
 
 const Session = struct {
-    id: []const u8,
+    ledger: unlogged.LockedSession,
     transcript_path: []const u8,
-    cost: f64,
-};
+    report: unlogged.Report,
 
-fn sessionOf(info: StdinInfo) ?Session {
-    return .{
-        .id = info.session_id orelse return null,
-        .transcript_path = info.transcript_path orelse return null,
-        .cost = info.session_cost orelse return null,
-    };
-}
+    fn begin(io: Io, allocator: mem.Allocator, dir: ?[]const u8, info: StdinInfo) ?Session {
+        const path = info.transcript_path orelse return null;
+        const cost = info.session_cost orelse return null;
+        const ledger = unlogged.LockedSession.begin(io, allocator, dir orelse return null, info.session_id orelse return null) orelse return null;
+        return .{ .ledger = ledger, .transcript_path = path, .report = .{ .total = cost, .duration_ms = info.cost_duration_ms } };
+    }
+};
 
 // ============================================================
 // Git Branch Detection
@@ -257,20 +265,20 @@ fn mainImpl(init: std.process.Init) !void {
 
     // Parse stdin JSON
     const stdin_info = parseStdin(allocator, stdin_data);
-
-    const now_ms: i64 = std.Io.Clock.real.now(io).toMilliseconds();
-    const day = time.getLocalDay(io, init.environ_map, allocator, @divFloor(now_ms, 1000));
-
-    // Scan transcripts (or use cache)
-    const resets_at_ms: ?i64 = if (stdin_info.rate_limit_5h) |rl| rl.resets_at_ms else null;
-    const session_files = if (stdin_info.transcript_path) |path| unlogged.sessionFiles(io, allocator, path) else &.{};
-    const scan_output = scan.scanTranscripts(io, init.environ_map, allocator, now_ms, day.start_ms, resets_at_ms, session_files);
     const config_dir = scan.getConfigDir(allocator, init.environ_map) catch null;
-    const scan_result: ?types.ScanResult = if (scan_output) |o| blk: {
-        const dir = config_dir orelse break :blk o.scan;
-        if (sessionOf(stdin_info)) |s| unlogged.record(io, allocator, dir, s.id, s.transcript_path, s.cost, session_files, o.files, now_ms);
-        break :blk unlogged.withUnlogged(io, allocator, dir, o.scan, now_ms, day.start_ms);
-    } else null;
+    if (stdin_info.session_start_hook) {
+        unlogged.markSessionStart(io, allocator, config_dir orelse return, stdin_info.session_id orelse return);
+        return;
+    }
+
+    const received = Io.Clock.real.now(io);
+    const session = Session.begin(io, allocator, config_dir, stdin_info);
+    var display = DisplayTime.current(io, init.environ_map, allocator);
+    const scan_result = blk: {
+        defer if (session) |s| s.ledger.close(io);
+        const dir = config_dir orelse break :blk null;
+        break :blk scanCosts(io, init.environ_map, allocator, dir, stdin_info, session, received, &display);
+    };
 
     // Resolve git branch
     var branch_buf: [256]u8 = undefined;
@@ -278,8 +286,69 @@ fn mainImpl(init: std.process.Init) !void {
 
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writerStreaming(io, &buf);
-    try output.printOutput(&writer.interface, theme, stdin_info, scan_result, now_ms, day.utc_offset_s, git_branch);
+    try output.printOutput(&writer.interface, theme, stdin_info, scan_result, display.ms, display.day.utc_offset_s, git_branch);
     try writer.interface.flush();
+}
+
+const DisplayTime = struct {
+    ms: i64,
+    day: time.LocalDay,
+
+    fn current(io: Io, env: *const std.process.Environ.Map, a: mem.Allocator) DisplayTime {
+        const ms = Io.Clock.real.now(io).toMilliseconds();
+        return .{ .ms = ms, .day = time.getLocalDay(io, env, a, @divFloor(ms, 1000)) };
+    }
+
+    fn refresh(self: *DisplayTime, io: Io, env: *const std.process.Environ.Map, a: mem.Allocator) void {
+        const ms = Io.Clock.real.now(io).toMilliseconds();
+        if (@divFloor(ms, 1000) != @divFloor(self.ms, 1000))
+            self.day = time.getLocalDay(io, env, a, @divFloor(ms, 1000));
+        self.ms = ms;
+    }
+};
+
+fn scanCosts(io: Io, env: *const std.process.Environ.Map, allocator: mem.Allocator, config_dir: []const u8, info: StdinInfo, session: ?Session, received: Io.Timestamp, display: *DisplayTime) ?types.ScanResult {
+    var view = CostView.open(io, allocator, config_dir) catch if (session != null) return null else null;
+    defer if (view) |v| v.file.close(io);
+    const incoming: CostView.Window = .{
+        .received_ns = @intCast(received.nanoseconds),
+        .end_ms = if (info.rate_limit_5h) |rl| rl.resets_at_ms orelse 0 else 0,
+    };
+    var locked = false;
+    while (true) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const files = if (info.transcript_path) |path| unlogged.sessionFiles(io, a, path) else &.{};
+        var update: ?scan.CacheUpdate = null;
+        const saved: CostView.Window = if (view) |v| v.window else .{};
+        const window = saved.select(incoming, display.ms);
+        const day_start = display.day.start_ms;
+        const reset = if (window.end_ms == 0) null else window.end_ms;
+        const scanned = scan.prepareTranscripts(io, env, a, display.ms, day_start, reset, files, .{
+            .pending = &update,
+            .reusable = if (view) |v| !v.cache_dirty else true,
+        });
+        if (view) |*v| {
+            var unchanged = true;
+            if (!locked) {
+                unchanged = v.lock(io) catch return null;
+                locked = true;
+            }
+            display.refresh(io, env, a);
+            if (!unchanged or day_start != display.day.start_ms) continue;
+            const snapshot = scanned orelse return null;
+            if (snapshot.window_end_ms) |end| if (end <= display.ms) continue;
+            if (update != null or session != null or !std.meta.eql(saved, window))
+                v.advance(io, window, update != null) catch return null;
+            if (update) |cache| {
+                if (cache.publish()) v.cachePublished(io);
+            }
+            if (session) |s| unlogged.recordReport(s.ledger, io, a, s.transcript_path, s.report, files, snapshot.files, received.toMilliseconds());
+        }
+        const result = scanned orelse return null;
+        return unlogged.reconciledCost(io, a, config_dir, result, display.ms, display.day.start_ms);
+    }
 }
 
 // ============================================================
@@ -623,6 +692,18 @@ test "parseStdin session identity and cost" {
     try std.testing.expectEqualStrings("abc-123", info.session_id.?);
     try std.testing.expectEqualStrings("/home/user/.claude/projects/p/abc-123.jsonl", info.transcript_path.?);
     try std.testing.expectApproxEqAbs(@as(f64, 2.5), info.session_cost.?, 1e-10);
+}
+
+test "only a local elapsed time can bound a cost reset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(?i64, 100), parseStdin(a, "{\"cost\":{\"total_duration_ms\":100}}").cost_duration_ms);
+    for ([_][]const u8{
+        "{\"remote\":{},\"cost\":{\"total_duration_ms\":100}}",
+        "{\"cost\":{\"total_duration_ms\":-1}}",
+        "{\"cost\":{\"total_duration_ms\":0.5}}",
+    }) |input| try std.testing.expect(parseStdin(a, input).cost_duration_ms == null);
 }
 
 test "parseStdin cwd" {

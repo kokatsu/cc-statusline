@@ -28,8 +28,14 @@ pub fn build(b: *std.Build) void {
         .root_module = exe.root_module,
     });
     const run_tests = b.addRunArtifact(exe_tests);
-    const test_step = b.step("test", "Run unit tests");
+    const test_step = b.step("test", "Run unit tests and native Linux concurrency checks");
     test_step.dependOn(&run_tests.step);
+    if (target.query.isNative() and target.result.os.tag == .linux) {
+        const concurrency = b.addSystemCommand(&.{ "timeout", "15s", "sh" });
+        concurrency.addFileArg(b.path("scripts/test-session-order.sh"));
+        concurrency.addArtifactArg2(exe, .{});
+        test_step.dependOn(&concurrency.step);
+    }
 
     // strip-dwarf: patch DWARF v5 for GNU tool compatibility
     const strip_dwarf = b.addExecutable(.{

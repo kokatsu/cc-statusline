@@ -26,10 +26,11 @@ const scan_window_ms: i64 = 25 * 60 * 60 * 1000; // 25h: 24h + 1h margin for tim
 const cache_magic = [4]u8{ 'C', 'C', 'S', 'L' };
 // Bump on a rate or prefix-matching change too, not only a layout change: the
 // cache holds computed costs, which would otherwise keep the old rates.
-const cache_ver: u32 = 13;
+const cache_ver: u32 = 15;
 const file_list_ttl_s: i64 = 300;
 // Larger indexes fall back to caching file summaries.
-const cache_max_bytes: usize = 1 * 1024 * 1024;
+const cache_max_bytes: usize = 16 * 1024 * 1024;
+const cache_file_summary_size = 32 + 24 + 4; // sizes, price, index hash, checkpoint, row count
 // Reader buffer for JSONL streaming; must hold one full line.
 const jsonl_buf_size: usize = 64 * 1024;
 // Cap on the one-shot JSONL read buffer. Beyond this, `jsonlReadBuf` falls
@@ -76,12 +77,31 @@ const Snapshot = struct {
     fn newer(a: Snapshot, b: Snapshot) bool {
         return a.timestamp_ms > b.timestamp_ms or (a.timestamp_ms == b.timestamp_ms and a.cost > b.cost);
     }
+
+    fn costSince(self: Snapshot, start_ms: i64) f64 {
+        return if (self.timestamp_ms >= start_ms) self.last_cost else 0;
+    }
+};
+
+pub const CostCheckpoint = struct {
+    startTime: i64,
+    totalCostUSD: f64,
+    totalDuration: i64,
+
+    pub fn parse(allocator: mem.Allocator, line: []const u8, id: []const u8) ?CostCheckpoint {
+        if (mem.find(u8, line, "\"cost-state\"") == null) return null;
+        const Row = struct { type: []const u8, sessionId: []const u8, startTime: i64, totalCostUSD: f64, totalDuration: i64 };
+        const row = std.json.parseFromSlice(Row, allocator, line, .{ .ignore_unknown_fields = true }) catch return null;
+        defer row.deinit();
+        const c = row.value;
+        if (!mem.eql(u8, c.type, "cost-state") or !mem.eql(u8, c.sessionId, id)) return null;
+        return .{ .startTime = c.startTime, .totalCostUSD = c.totalCostUSD, .totalDuration = c.totalDuration };
+    }
 };
 
 pub const CachedFileEntry = struct {
     path: []const u8,
     file_size: i64,
-    per_file_cost: f64,
     /// Cost of every entry in the file, deduplicated within the file only.
     /// A cross-file dedup would make the value depend on which other files
     /// the scan saw first, so a session's transcript cost would move without
@@ -91,10 +111,77 @@ pub const CachedFileEntry = struct {
     parsed_size: i64,
     /// A null index lets an oversized cache serve totals until the next change.
     snapshots: ?[]const Snapshot = &.{},
+    /// Identifies the priced rows even when the on-disk index is omitted.
+    index_hash: u64 = 0,
+    checkpoint: ?CostCheckpoint = null,
+
+    pub fn costSince(self: CachedFileEntry, start_ms: i64) ?f64 {
+        if (start_ms == 0) return self.lifetime_cost;
+        return snapshotCostSince(self.snapshots orelse return null, start_ms);
+    }
 };
+
+pub const CostHistory = struct {
+    bytes: []const u8 = &.{},
+    keyed: bool = false,
+    pub const stride = 16;
+    pub const keyed_stride: usize = 24;
+    pub const Price = struct { timestamp_ms: i64, amount: f64, id: u64 };
+
+    pub fn writePrice(w: *Io.Writer, row: Price) !void {
+        try w.writeInt(i64, row.timestamp_ms, .little);
+        try w.writeInt(u64, @bitCast(row.amount), .little);
+        try w.writeInt(u64, row.id, .little);
+    }
+
+    pub fn next(h: CostHistory, pos: *usize) ?Price {
+        if (pos.* == h.bytes.len) return null;
+        const row = h.bytes[pos.*..];
+        pos.* += if (h.keyed) keyed_stride else stride;
+        return .{
+            .timestamp_ms = mem.readInt(i64, row[0..8], .little),
+            .amount = @bitCast(mem.readInt(u64, row[8..16], .little)),
+            .id = if (h.keyed) mem.readInt(u64, row[16..24], .little) else 0,
+        };
+    }
+
+    pub fn fromRows(allocator: mem.Allocator, rows: []const Snapshot) !CostHistory {
+        var out: Io.Writer.Allocating = .init(allocator);
+        var anonymous_at: ?i64 = null;
+        for (rows) |row| {
+            if (row.hash == 0 and row.last_cost <= 0) continue;
+            if (row.hash == 0 and anonymous_at == row.timestamp_ms) {
+                const prev = out.written()[out.written().len - 16 ..][0..8];
+                const amount: f64 = @bitCast(mem.readInt(u64, prev, .little));
+                mem.writeInt(u64, prev, @bitCast(amount + row.last_cost), .little);
+                continue;
+            }
+            try writePrice(&out.writer, .{ .timestamp_ms = row.timestamp_ms, .amount = row.last_cost, .id = row.hash });
+            anonymous_at = if (row.hash == 0) row.timestamp_ms else null;
+        }
+        return .{ .bytes = out.written(), .keyed = out.written().len != 0 };
+    }
+
+    pub fn since(self: CostHistory, start_ms: i64) ?f64 {
+        if (self.bytes.len == 0) return null;
+        var total: f64 = 0;
+        var pos: usize = 0;
+        while (self.next(&pos)) |row| if (row.timestamp_ms >= start_ms) {
+            total += row.amount;
+        };
+        return total;
+    }
+};
+
+fn snapshotCostSince(rows: []const Snapshot, start_ms: i64) f64 {
+    var cost: f64 = 0;
+    for (rows) |row| cost += row.costSince(start_ms);
+    return cost;
+}
 
 pub const ScanOutput = struct {
     scan: ScanResult,
+    window_end_ms: ?i64 = null,
     /// Every transcript the scan tracks, for per-file lookups such as a
     /// session's lifetime cost.
     files: []const CachedFileEntry,
@@ -118,6 +205,26 @@ const CacheResult = struct {
             if (now_ms >= block.end_ms) result.block = null;
         }
         return result;
+    }
+};
+
+pub const CacheUpdate = struct {
+    path: []const u8,
+    value: CacheResult,
+
+    pub fn publish(self: CacheUpdate) bool {
+        const v = self.value;
+        return writeCache(v.scan, v.files, v.write_time_s, v.last_full_scan_s, v.day_start_ms, v.window_end_ms, self.path);
+    }
+};
+
+const CacheTarget = struct {
+    path: []const u8,
+    pending: ?*?CacheUpdate = null,
+
+    fn store(self: CacheTarget, value: CacheResult) void {
+        const update: CacheUpdate = .{ .path = self.path, .value = value };
+        if (self.pending) |out| out.* = update else _ = update.publish();
     }
 };
 
@@ -157,30 +264,32 @@ fn logOpendirError(path: []const u8, err: anyerror) void {
     } else |_| {}
 }
 
-fn collectTranscriptFiles(allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64) []FileInfo {
+fn collectTranscriptFiles(allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64) ![]FileInfo {
     var files: std.ArrayList(FileInfo) = .empty;
     const cutoff_ms = now_ms - scan_window_ms;
 
     var projects_dir = Io.Dir.openDirAbsolute(g_io, projects_path, .{ .iterate = true }) catch |err| {
         logOpendirError(projects_path, err);
-        return files.toOwnedSlice(allocator) catch &.{};
+        if (err != error.FileNotFound) return err;
+        return files.toOwnedSlice(allocator);
     };
     defer projects_dir.close(g_io);
 
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var proj_it = projects_dir.iterate();
-    while (proj_it.next(g_io) catch null) |proj_entry| {
+    while (try proj_it.next(g_io)) |proj_entry| {
         if (proj_entry.kind != .directory) continue;
         const proj_path = mem.print(&path_buf, "{s}/{s}", .{ projects_path, proj_entry.name }) catch continue;
-        scanDirRecursive(allocator, proj_path, &files, cutoff_ms);
+        try scanDirRecursive(allocator, proj_path, &files, cutoff_ms);
     }
 
-    return files.toOwnedSlice(allocator) catch &.{};
+    return files.toOwnedSlice(allocator);
 }
 
-fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList(FileInfo), cutoff_ms: i64) void {
+fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList(FileInfo), cutoff_ms: i64) error{ OutOfMemory, ScanFailed }!void {
     var dir = Io.Dir.openDirAbsolute(g_io, dir_path, .{ .iterate = true }) catch |err| {
         logOpendirError(dir_path, err);
+        if (err != error.FileNotFound) return error.ScanFailed;
         return;
     };
     defer dir.close(g_io);
@@ -189,17 +298,20 @@ fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *
     // because the callee finishes before we touch the buffer again.
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var it = dir.iterate();
-    while (it.next(g_io) catch null) |entry| {
+    while (it.next(g_io) catch return error.ScanFailed) |entry| {
         if (entry.kind == .directory) {
             const sub_path = mem.print(&path_buf, "{s}/{s}", .{ dir_path, entry.name }) catch continue;
-            scanDirRecursive(allocator, sub_path, files, cutoff_ms);
+            try scanDirRecursive(allocator, sub_path, files, cutoff_ms);
         } else if (entry.kind == .file and mem.endsWith(u8, entry.name, ".jsonl")) {
-            const stat = dir.statFile(g_io, entry.name, .{}) catch continue;
+            const stat = dir.statFile(g_io, entry.name, .{}) catch |err| {
+                if (err == error.FileNotFound) continue;
+                return error.ScanFailed;
+            };
 
             if (!isRecentLog(stat, cutoff_ms)) continue;
 
-            const abs_path = allocator.print("{s}/{s}", .{ dir_path, entry.name }) catch continue;
-            files.append(allocator, .{ .path = abs_path, .size = @intCast(stat.size) }) catch continue;
+            const abs_path = try allocator.print("{s}/{s}", .{ dir_path, entry.name });
+            try files.append(allocator, .{ .path = abs_path, .size = @intCast(stat.size) });
         }
     }
 }
@@ -222,35 +334,48 @@ fn jsonlReadBuf(tmp: std.mem.Allocator, fi_size: i64, stack_buf: []u8) []u8 {
     return tmp.alloc(u8, buf_size) catch stack_buf;
 }
 
-pub fn parseJsonlContent(allocator: mem.Allocator, content: []const u8, entries: anytype) void {
+pub fn parseJsonlContent(allocator: mem.Allocator, content: []const u8, entries: anytype) !void {
     var reader = Io.Reader.fixed(content);
-    _ = parseJsonlReader(allocator, &reader, entries);
+    _ = try parseJsonlReader(allocator, &reader, entries);
 }
 
 /// Returns the number of bytes through the last complete record in this read.
-fn parseJsonlReader(allocator: mem.Allocator, reader: *Io.Reader, entries: anytype) i64 {
+fn parseJsonlReader(allocator: mem.Allocator, reader: *Io.Reader, entries: anytype) !i64 {
     var parsed: i64 = 0;
     var spill: Io.Writer.Allocating = .init(allocator);
     defer spill.deinit();
     while (true) {
         const line = reader.takeDelimiterExclusive('\n') catch |err| switch (err) {
-            error.EndOfStream, error.ReadFailed => return parsed,
+            error.EndOfStream => return parsed,
+            error.ReadFailed => return error.ReadFailed,
             error.StreamTooLong => blk: {
                 spill.clearRetainingCapacity();
-                _ = reader.streamDelimiterEnding(&spill.writer, '\n') catch return parsed;
+                _ = try reader.streamDelimiterEnding(&spill.writer, '\n');
                 break :blk spill.written();
             },
         };
         // Both reader paths leave the newline buffered, or an empty buffer at EOF.
         const has_newline = reader.bufferedLen() != 0;
-        if (!has_newline and !(std.json.validate(allocator, line) catch false)) return parsed;
-        if (mem.find(u8, line, usage_marker) != null) {
-            if (parseJsonlLine(line) catch null) |entry| entries.append(allocator, entry) catch return parsed;
+        if (!has_newline and !(try std.json.validate(allocator, line))) return parsed;
+        if (@TypeOf(entries) == *FileIndex) {
+            if (entries.session_id) |id| {
+                if (CostCheckpoint.parse(allocator, line, id)) |c| entries.checkpoint = c;
+            }
+        }
+        if (@TypeOf(entries) == *CheckpointStarts) {
+            if (CostCheckpoint.parse(allocator, line, entries.id)) |c| {
+                if (c.startTime > 0 and c.totalDuration >= 0 and c.totalCostUSD >= 0) try entries.starts.put(allocator, c.startTime, {});
+            }
+        } else if (mem.find(u8, line, usage_marker) != null) {
+            if (parseJsonlLine(line) catch null) |entry| try entries.append(allocator, entry);
         }
         parsed += @intCast(line.len);
+        if (has_newline) {
+            reader.toss(1);
+            parsed += 1;
+        }
+        if (@TypeOf(entries) == *OpeningSearch) entries.checkV2Boundary(parsed);
         if (!has_newline) return parsed;
-        reader.toss(1);
-        parsed += 1;
     }
 }
 
@@ -930,7 +1055,7 @@ fn parseCacheBytes(allocator: std.mem.Allocator, content: []const u8) ?CacheResu
         };
     }
 
-    const min_file_size = 2 + 32 + 2;
+    const min_file_size = 2 + cache_file_summary_size;
     if (file_count > (content.len - pos) / min_file_size) return null;
     const files = allocator.alloc(CachedFileEntry, file_count) catch return null;
     var parsed: usize = 0;
@@ -945,14 +1070,19 @@ fn parseCacheBytes(allocator: std.mem.Allocator, content: []const u8) ?CacheResu
         if (pos + path_len > content.len) return null;
         const path = content[pos..][0..path_len];
         pos += path_len;
-        if (pos + 32 + 2 > content.len) return null;
+        if (pos + cache_file_summary_size > content.len) return null;
         const file_size = readVal(i64, content, &pos);
-        const per_file_cost = readVal(f64, content, &pos);
         const lifetime_cost = readVal(f64, content, &pos);
         const parsed_size = readVal(i64, content, &pos);
-        const count = readVal(u16, content, &pos);
-        const snapshots: ?[]const Snapshot = if (count == std.math.maxInt(u16)) null else blk: {
-            if (@as(usize, count) * @sizeOf(Snapshot) > content.len - pos) return null;
+        const index_hash = readVal(u64, content, &pos);
+        const checkpoint = CostCheckpoint{
+            .startTime = readVal(i64, content, &pos),
+            .totalCostUSD = readVal(f64, content, &pos),
+            .totalDuration = readVal(i64, content, &pos),
+        };
+        const count = readVal(u32, content, &pos);
+        const snapshots: ?[]const Snapshot = if (count == std.math.maxInt(u32)) null else blk: {
+            if (count > (content.len - pos) / @sizeOf(Snapshot)) return null;
             const buf = allocator.alloc(Snapshot, count) catch return null;
             for (buf) |*snapshot| snapshot.* = .{
                 .hash = readVal(u64, content, &pos),
@@ -965,9 +1095,10 @@ fn parseCacheBytes(allocator: std.mem.Allocator, content: []const u8) ?CacheResu
         file.* = .{
             .path = path,
             .file_size = file_size,
-            .per_file_cost = per_file_cost,
             .lifetime_cost = lifetime_cost,
             .parsed_size = parsed_size,
+            .index_hash = index_hash,
+            .checkpoint = if (checkpoint.startTime > 0) checkpoint else null,
             .snapshots = snapshots,
         };
         parsed += 1;
@@ -1017,22 +1148,32 @@ fn serializeCacheBytes(w: anytype, result: ScanResult, files: []const CachedFile
     try writeVal(w, @as(u32, @intCast(files.len)));
 
     var encoded_size = cache_header_size;
-    for (files) |f| encoded_size += 2 + f.path.len + 32 + 2 + @sizeOf(Snapshot) * (if (f.snapshots) |items| items.len else 0);
+    for (files) |f| encoded_size += 2 + f.path.len + cache_file_summary_size;
+    if (encoded_size > cache_max_bytes) return error.CacheTooLarge;
+    var remaining_rows = (cache_max_bytes - encoded_size) / @sizeOf(Snapshot);
     for (files) |entry| {
         var len_buf: [2]u8 = undefined;
         mem.writeInt(u16, &len_buf, @intCast(entry.path.len), .little);
         try w.writeAll(&len_buf);
         try w.writeAll(entry.path);
         try writeVal(w, entry.file_size);
-        try writeVal(w, entry.per_file_cost);
         try writeVal(w, entry.lifetime_cost);
         try writeVal(w, entry.parsed_size);
-        const items = if (encoded_size <= cache_max_bytes) entry.snapshots else null;
-        const snapshots = items orelse {
-            try writeVal(w, @as(u16, std.math.maxInt(u16)));
+        try writeVal(w, entry.index_hash);
+        const checkpoint = entry.checkpoint orelse CostCheckpoint{ .startTime = 0, .totalCostUSD = 0, .totalDuration = 0 };
+        try writeVal(w, checkpoint.startTime);
+        try writeVal(w, checkpoint.totalCostUSD);
+        try writeVal(w, checkpoint.totalDuration);
+        const snapshots = entry.snapshots orelse {
+            try writeVal(w, @as(u32, std.math.maxInt(u32)));
             continue;
         };
-        try writeVal(w, @as(u16, @intCast(snapshots.len)));
+        if (snapshots.len > remaining_rows) {
+            try writeVal(w, @as(u32, std.math.maxInt(u32)));
+            continue;
+        }
+        remaining_rows -= snapshots.len;
+        try writeVal(w, @as(u32, @intCast(snapshots.len)));
         for (snapshots) |t| {
             try writeVal(w, t.hash);
             try writeVal(w, t.timestamp_ms);
@@ -1064,12 +1205,12 @@ pub fn tmpPath(io: Io, buf: []u8, cp: []const u8) ?[]const u8 {
     return mem.print(buf, "{s}.{x}.tmp", .{ cp, ns }) catch null;
 }
 
-fn writeCache(result: ScanResult, files: []const CachedFileEntry, now_s: i64, last_full_scan_s: i64, day_start_ms: i64, window_end_ms: ?i64, cp: []const u8) void {
+fn writeCache(result: ScanResult, files: []const CachedFileEntry, now_s: i64, last_full_scan_s: i64, day_start_ms: i64, window_end_ms: ?i64, cp: []const u8) bool {
     var tmp_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const tmp_path = tmpPath(g_io, &tmp_buf, cp) orelse return;
+    const tmp_path = tmpPath(g_io, &tmp_buf, cp) orelse return false;
     var f = Io.Dir.createFileAbsolute(g_io, tmp_path, .{ .exclusive = true }) catch |err| {
         if (err != error.PathAlreadyExists) logWriteCacheError(tmp_path, err);
-        return;
+        return false;
     };
     defer f.close(g_io);
     var wbuf: [8192]u8 = undefined;
@@ -1081,12 +1222,14 @@ fn writeCache(result: ScanResult, files: []const CachedFileEntry, now_s: i64, la
     };
     if (!written) {
         Io.Dir.deleteFileAbsolute(g_io, tmp_path) catch {};
-        return;
+        return false;
     }
     Io.Dir.renameAbsolute(tmp_path, cp, g_io) catch |err| {
         logWriteCacheError(cp, err);
         Io.Dir.deleteFileAbsolute(g_io, tmp_path) catch {};
+        return false;
     };
+    return true;
 }
 
 // ============================================================
@@ -1095,11 +1238,11 @@ fn writeCache(result: ScanResult, files: []const CachedFileEntry, now_s: i64, la
 
 /// Bench-only entry that bypasses the cache read and forces a full scan from
 /// `projects_path`. Note it still writes the cache to `cp` — benches pass a
-/// sandbox path. `cc-statusline` itself goes through `scanTranscripts`.
-pub fn benchFullScan(io: Io, allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64, day_start_ms: i64, cp: []const u8) ScanResult {
+/// sandbox path. The CLI publishes its scan cache together with the cost view.
+pub fn benchFullScan(io: Io, allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64, day_start_ms: i64, cp: []const u8) !ScanResult {
     g_io = io;
     const now_s = @divFloor(now_ms, @as(i64, 1000));
-    return fullScan(allocator, projects_path, now_ms, now_s, day_start_ms, null, cp, null).scan;
+    return (try fullScan(allocator, projects_path, now_ms, now_s, day_start_ms, null, cp, null)).scan;
 }
 
 /// Phases of `benchFullScanProfiled`. Used as both a label source and an index
@@ -1128,34 +1271,177 @@ pub fn benchFullScanProfiled(
     day_start_ms: i64,
     timings: *PhaseTimings,
     cp: []const u8,
-) ScanResult {
+) !ScanResult {
     g_io = io;
     @memset(timings, 0);
-    return fullScan(allocator, projects_path, now_ms, @divFloor(now_ms, 1000), day_start_ms, null, cp, timings).scan;
+    return (try fullScan(allocator, projects_path, now_ms, @divFloor(now_ms, 1000), day_start_ms, null, cp, timings)).scan;
 }
 
 pub const FileCost = struct {
     size: i64,
     cost: f64,
+    rows: []const Snapshot,
+    index_hash: u64,
 };
 
-/// Lifetime cost of one transcript parsed from scratch, deduplicated within
-/// the file: the same count `CachedFileEntry.lifetime_cost` keeps, for files
-/// the shared cache does not track. `size` is the size stat reported before
-/// the read, so an append racing the parse makes it lag the cost and the
-/// next caller re-parses.
-pub fn parseFileLifetimeCost(io: Io, allocator: std.mem.Allocator, path: []const u8) ?FileCost {
+pub fn parseFileCostSince(io: Io, allocator: std.mem.Allocator, path: []const u8, start_ms: i64) ?FileCost {
+    var index = FileIndex{};
+    const size = readCostFile(io, allocator, path, &index, null) orelse return null;
+    return .{
+        .size = size,
+        .cost = if (start_ms == 0) index.lifetimeCost() else snapshotCostSince(index.rows.items, start_ms),
+        .rows = index.rows.items,
+        .index_hash = index.fingerprint(),
+    };
+}
+
+pub fn recoverHistory(io: Io, a: mem.Allocator, saved: CostHistory, path: []const u8, size: i64, hash: u64, tracked: []const CachedFileEntry) !CostHistory {
+    if (saved.keyed or size <= 0 or hash == 0) return saved;
+    for (tracked) |f| {
+        if (f.index_hash == hash and mem.eql(u8, f.path, path)) {
+            if (f.snapshots) |rows| return try CostHistory.fromRows(a, rows);
+        }
+    }
+    const index = indexAt(io, a, path, size) orelse return saved;
+    if (index.fingerprint() != hash) return saved;
+    return try CostHistory.fromRows(a, index.rows.items);
+}
+
+/// The history of a file's first `size` bytes. Without a fingerprint, a
+/// rewrite of that prefix goes unnoticed.
+pub fn historyAt(io: Io, a: mem.Allocator, path: []const u8, size: i64) !?CostHistory {
+    if (size <= 0) return null;
+    const index = indexAt(io, a, path, size) orelse return null;
+    return try CostHistory.fromRows(a, index.rows.items);
+}
+
+fn indexAt(io: Io, a: mem.Allocator, path: []const u8, size: i64) ?FileIndex {
+    var index: FileIndex = .{};
+    _ = readCostFile(io, a, path, &index, @intCast(size)) orelse return null;
+    return index;
+}
+
+fn readCostFile(io: Io, allocator: std.mem.Allocator, path: []const u8, entries: anytype, length: ?u64) ?i64 {
     g_io = io;
-    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     var f = Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer f.close(io);
+    const stat = f.stat(io) catch return null;
+    if (stat.kind != .file) return null;
     var rbuf: [jsonl_buf_size]u8 = undefined;
-    var reader = f.readerStreaming(io, &rbuf);
-    var index = FileIndex{};
-    _ = parseJsonlReader(allocator, &reader.interface, &index);
-    if (reader.err != null) return null;
-    return .{ .size = @intCast(stat.size), .cost = index.lifetimeCost() };
+    var reader = f.readerStreaming(io, &.{});
+    const size = length orelse stat.size;
+    if (size > stat.size) return null;
+    var bounded = reader.interface.limited(.limited64(size), &rbuf);
+    _ = parseJsonlReader(allocator, &bounded.interface, entries) catch return null;
+    if (reader.err != null or bounded.remaining != .nothing) return null;
+    return @intCast(size);
 }
+
+const CheckpointStarts = struct {
+    id: []const u8,
+    starts: std.AutoArrayHashMapUnmanaged(i64, void) = .empty,
+};
+
+pub fn checkpointStarts(io: Io, a: mem.Allocator, path: []const u8, id: []const u8, limit: u64) []const i64 {
+    var history: CheckpointStarts = .{ .id = id };
+    _ = readCostFile(io, a, path, &history, limit) orelse return &.{};
+    const dates = history.starts.keys();
+    mem.sort(i64, dates, {}, std.sort.asc(i64));
+    return dates;
+}
+
+const OpeningSearch = struct {
+    index: FileIndex = .{},
+    // For a vanished file, only rows old enough to have been priced can
+    // reconstruct its saved cost. The complete index still verifies this read.
+    verification: ?struct { full: FileIndex = .{}, priced_by_ms: i64 } = null,
+    start_ms: i64,
+    opening: OpeningCost,
+    scoped: ?f64 = null,
+    running_cost: f64 = 0,
+    running_scoped: f64 = 0,
+    matches_scoped: bool = false,
+    hasher: std.hash.Wyhash = .init(0),
+    hashed_rows: usize = 0,
+
+    // A v2 opening has only a length and total. Both must agree at a complete record.
+    fn checkV2Boundary(self: *OpeningSearch, pos: i64) void {
+        if (self.opening.index_hash == 0 and pos == self.opening.size and @abs(self.index.lifetimeCost() - self.opening.cost) < 1e-9)
+            self.scoped = snapshotCostSince(self.index.rows.items, self.start_ms);
+    }
+
+    fn append(self: *OpeningSearch, allocator: mem.Allocator, entry: TranscriptEntry) !void {
+        if (self.verification) |*v| {
+            try v.full.append(allocator, entry);
+            if (entry.timestamp_ms > v.priced_by_ms) return;
+        }
+        const amount_only = self.opening.size < 0 and self.opening.index_hash == 0;
+        if (!amount_only and (self.scoped != null or self.opening.index_hash == 0))
+            return self.index.append(allocator, entry);
+        const i = self.index.ids.get(entry.dedup_hash) orelse self.index.rows.items.len;
+        const previous = if (i < self.index.rows.items.len) self.index.rows.items[i] else null;
+        try self.index.append(allocator, entry);
+        const row = self.index.rows.items[i];
+        if (previous) |old| {
+            if (mem.eql(u8, mem.asBytes(&row), mem.asBytes(&old))) return;
+            if (i < self.hashed_rows) {
+                self.hasher = .init(0);
+                self.hashed_rows = 0;
+            }
+        }
+        self.running_cost += row.last_cost - if (previous) |old| old.last_cost else 0;
+        if (amount_only) {
+            // An absent file keeps the price of an earlier cutoff, which is either
+            // its lifetime or its scoped total. The two can match different prefixes.
+            self.running_scoped += row.costSince(self.start_ms) - if (previous) |old| old.costSince(self.start_ms) else 0;
+            if (@abs(self.running_scoped - self.opening.cost) <= 1e-9) self.matches_scoped = true;
+            if (@abs(self.running_cost - self.opening.cost) <= 1e-9)
+                self.scoped = @max(self.scoped orelse 0, self.running_scoped);
+            return;
+        }
+        if (@abs(self.running_cost - self.opening.cost) > 1e-9) return;
+        self.hasher.update(mem.sliceAsBytes(self.index.rows.items[self.hashed_rows..]));
+        self.hashed_rows = self.index.rows.items.len;
+        if (self.hasher.final() == self.opening.index_hash) self.scoped = snapshotCostSince(self.index.rows.items, self.start_ms);
+    }
+};
+
+pub const OpeningCost = struct {
+    size: i64,
+    cost: f64,
+    index_hash: u64,
+    history: CostHistory = .{},
+
+    pub fn costFromRange(self: OpeningCost, start_ms: i64) ?f64 {
+        return self.history.since(start_ms);
+    }
+
+    const Price = struct {
+        basis: union(enum) { scoped: f64, rewritten: struct { before_period: f64, in_period: f64 } },
+        matches_scoped: bool = false,
+    };
+
+    /// Appended records may replay an opening request at a different price.
+    /// Match the priced index before applying those later replays.
+    pub fn price(self: OpeningCost, io: Io, allocator: mem.Allocator, path: []const u8, start_ms: i64, current_hash: u64, priced_by_ms: ?i64) ?Price {
+        var search = OpeningSearch{
+            .start_ms = start_ms,
+            .opening = self,
+            .verification = if (priced_by_ms) |t| .{ .priced_by_ms = t } else null,
+        };
+        _ = readCostFile(io, allocator, path, &search, null) orelse return null;
+        const full = if (search.verification) |*v| &v.full else &search.index;
+        if (full.fingerprint() != current_hash) return null;
+        if (search.scoped) |cost| return .{ .basis = .{ .scoped = cost }, .matches_scoped = search.matches_scoped };
+        if (search.matches_scoped) return .{ .basis = .{ .scoped = self.cost } };
+        var before_period: f64 = 0;
+        var in_period: f64 = 0;
+        for (search.index.rows.items) |row| {
+            if (row.timestamp_ms < start_ms) before_period += row.last_cost else in_period += row.last_cost;
+        }
+        return .{ .basis = .{ .rewritten = .{ .before_period = before_period, .in_period = in_period } } };
+    }
+};
 
 /// Which 5-hour window the next scan runs against, and whether the cached
 /// result still belongs to that window.
@@ -1169,45 +1455,46 @@ const WindowPlan = struct {
 /// block falls back to the gap heuristic, which anchors on activity rather than
 /// on Claude Code's reset hour and so reads as a sudden jump in the 5h cost.
 fn planWindow(cached_window_ms: ?i64, resets_at_ms: ?i64, now_ms: i64) WindowPlan {
-    const cached_window = cached_window_ms orelse return .{
-        .reset_ms = resets_at_ms,
-        .reuse_cache = resets_at_ms == null,
-    };
-    const live = cached_window > now_ms;
-    return .{
-        .reset_ms = resets_at_ms orelse if (live) cached_window else null,
-        .reuse_cache = live and (resets_at_ms orelse cached_window) == cached_window,
-    };
+    const known = resets_at_ms orelse cached_window_ms;
+    const current = if ((known orelse 0) > now_ms) known else null;
+    return .{ .reset_ms = current, .reuse_cache = current == cached_window_ms };
 }
 
+pub const CacheOptions = struct {
+    pending: ?*?CacheUpdate = null,
+    reusable: bool = true,
+};
+
 /// Active session files can invalidate the cached result or file list before its TTL.
-pub fn scanTranscripts(io: Io, env: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_ms: i64, day_start_ms: i64, resets_at_ms: ?i64, fresh: []const FileInfo) ?ScanOutput {
+pub fn prepareTranscripts(io: Io, env: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_ms: i64, day_start_ms: i64, resets_at_ms: ?i64, fresh: []const FileInfo, options: CacheOptions) ?ScanOutput {
     g_io = io;
     const config_dir = getConfigDir(allocator, env) catch return null;
     const projects_path = Io.Dir.path.join(allocator, &.{ config_dir, "projects" }) catch return null;
     const cp = allocator.print("{s}/{s}", .{ config_dir, cache_name }) catch return null;
+    const target: CacheTarget = .{ .path = cp, .pending = options.pending };
     const now_s = @divFloor(now_ms, @as(i64, 1000));
 
-    var reset_ms = resets_at_ms;
+    var reset_ms = planWindow(null, resets_at_ms, now_ms).reset_ms;
 
-    if (readCache(allocator, cp)) |cached| {
+    const reusable = if (options.reusable) readCache(allocator, cp) else null;
+    if (reusable) |cached| {
         const plan = planWindow(cached.window_end_ms, resets_at_ms, now_ms);
         reset_ms = plan.reset_ms;
 
         if (plan.reuse_cache and cached.day_start_ms == day_start_ms) {
             const change = sessionFileChange(cached.files, fresh, projects_path, now_ms);
             if (change == .unchanged and now_s - cached.write_time_s <= cache_ttl_s) {
-                return .{ .scan = cached.scanAt(now_ms), .files = cached.files };
+                return .{ .scan = cached.scanAt(now_ms), .files = cached.files, .window_end_ms = reset_ms };
             }
             if (change != .new_file and now_s - cached.last_full_scan_s <= file_list_ttl_s and cached.files.len > 0) {
-                if (diffScan(allocator, cached, now_ms, now_s, day_start_ms, cp)) |result| {
+                if (prepareDiff(allocator, cached, now_ms, now_s, day_start_ms, target)) |result| {
                     return result;
                 }
             }
         }
     }
 
-    return fullScan(allocator, projects_path, now_ms, now_s, day_start_ms, reset_ms, cp, null);
+    return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, reset_ms, target, null) catch null;
 }
 
 const SessionFileChange = enum { unchanged, resized, new_file };
@@ -1224,7 +1511,7 @@ fn sessionFileChange(files: []const CachedFileEntry, current: []const FileInfo, 
     return change;
 }
 
-fn findCachedFile(files: []const CachedFileEntry, path: []const u8) ?CachedFileEntry {
+pub fn findCachedFile(files: []const CachedFileEntry, path: []const u8) ?CachedFileEntry {
     for (files) |f| {
         if (mem.eql(u8, f.path, path)) return f;
     }
@@ -1255,6 +1542,8 @@ fn isDiscoverableTranscript(projects_path: []const u8, path: []const u8, now_ms:
 pub const FileIndex = struct {
     rows: std.ArrayList(Snapshot) = .empty,
     ids: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    session_id: ?[]const u8 = null,
+    checkpoint: ?CostCheckpoint = null,
 
     fn fromCache(allocator: mem.Allocator, previous: []const Snapshot) !FileIndex {
         var index = FileIndex{};
@@ -1285,10 +1574,32 @@ pub const FileIndex = struct {
         for (index.rows.items) |row| cost += row.last_cost;
         return cost;
     }
+
+    fn fingerprint(index: *const FileIndex) u64 {
+        return std.hash.Wyhash.hash(0, mem.sliceAsBytes(index.rows.items));
+    }
 };
 
+fn refreshFileIndex(allocator: mem.Allocator, file: *CachedFileEntry, size: i64) !void {
+    const f = try Io.Dir.openFileAbsolute(g_io, file.path, .{});
+    defer f.close(g_io);
+    var buf: [jsonl_buf_size]u8 = undefined;
+    var reader = f.reader(g_io, &buf);
+    const offset = if (file.snapshots != null) file.parsed_size else 0;
+    try reader.seekTo(@intCast(offset));
+    var index = if (file.snapshots) |rows| try FileIndex.fromCache(allocator, rows) else FileIndex{};
+    index.session_id = Io.Dir.path.stem(file.path);
+    if (offset > 0) index.checkpoint = file.checkpoint;
+    file.parsed_size = offset + try parseJsonlReader(allocator, &reader.interface, &index);
+    file.file_size = size;
+    file.snapshots = index.rows.items;
+    file.index_hash = index.fingerprint();
+    file.checkpoint = index.checkpoint;
+    file.lifetime_cost = index.lifetimeCost();
+}
+
 /// Read only appended bytes, then apply the same accounting as a full scan.
-fn diffScan(allocator: mem.Allocator, cached: CacheResult, now_ms: i64, now_s: i64, day_start_ms: i64, cp: []const u8) ?ScanOutput {
+fn prepareDiff(allocator: mem.Allocator, cached: CacheResult, now_ms: i64, now_s: i64, day_start_ms: i64, target: CacheTarget) ?ScanOutput {
     const files = allocator.dupe(CachedFileEntry, cached.files) catch return null;
     var changed = false;
     for (files) |*file| {
@@ -1296,56 +1607,43 @@ fn diffScan(allocator: mem.Allocator, cached: CacheResult, now_ms: i64, now_s: i
         const size: i64 = @intCast(st.size);
         if (size < file.file_size) return null;
         if (size == file.file_size) continue;
-        const previous = file.snapshots orelse return null;
-        var f = Io.Dir.openFileAbsolute(g_io, file.path, .{}) catch return null;
-        defer f.close(g_io);
-        var buf: [jsonl_buf_size]u8 = undefined;
-        var r = f.reader(g_io, &buf);
-        r.seekTo(@intCast(file.parsed_size)) catch return null;
-        var index = FileIndex.fromCache(allocator, previous) catch return null;
-        file.parsed_size += parseJsonlReader(allocator, &r.interface, &index);
-        if (r.err != null) return null;
-        file.file_size = size;
-        file.snapshots = index.rows.items;
-        file.lifetime_cost = index.lifetimeCost();
+        refreshFileIndex(allocator, file, size) catch return null;
         changed = true;
     }
+    if (changed) for (files) |*file| {
+        if (file.snapshots == null) refreshFileIndex(allocator, file, file.file_size) catch return null;
+    };
     var timer = PhaseTimer{ .timings = null };
     const result = if (changed) aggregate(allocator, files, now_ms, day_start_ms, cached.window_end_ms, &timer) catch return null else cached.scanAt(now_ms);
-    writeCache(result, files, now_s, cached.last_full_scan_s, day_start_ms, cached.window_end_ms, cp);
-    return .{ .scan = result, .files = files };
+    target.store(.{ .scan = result, .files = files, .write_time_s = now_s, .last_full_scan_s = cached.last_full_scan_s, .day_start_ms = day_start_ms, .window_end_ms = cached.window_end_ms });
+    return .{ .scan = result, .files = files, .window_end_ms = cached.window_end_ms };
 }
 
 fn aggregate(allocator: mem.Allocator, files: []CachedFileEntry, now_ms: i64, day_start_ms: i64, resets_at_ms: ?i64, timer: *PhaseTimer) !ScanResult {
-    const Owner = struct { file: usize, snapshot: Snapshot };
-    var winners: std.AutoArrayHashMapUnmanaged(u64, Owner) = .empty;
+    var winners: std.AutoArrayHashMapUnmanaged(u64, Snapshot) = .empty;
     var unique: std.ArrayList(Snapshot) = .empty;
-    // Fix both the owner of identical copies and the floating-point summation order.
+    // Keep floating-point summation independent of directory enumeration order.
     mem.sort(CachedFileEntry, files, {}, struct {
         fn byPath(_: void, a: CachedFileEntry, b: CachedFileEntry) bool {
             return mem.lessThan(u8, a.path, b.path);
         }
     }.byPath);
-    for (files, 0..) |*file, i| {
-        file.per_file_cost = 0;
+    for (files) |file| {
         for (file.snapshots orelse return error.MissingIndex) |snap| {
             if (snap.hash == 0) {
                 try unique.append(allocator, snap);
-                if (snap.timestamp_ms >= day_start_ms) file.per_file_cost += snap.cost;
                 continue;
             }
             const slot = try winners.getOrPut(allocator, snap.hash);
-            if (slot.found_existing and !snap.newer(slot.value_ptr.snapshot)) continue;
-            slot.value_ptr.* = .{ .file = i, .snapshot = snap };
+            if (slot.found_existing and !snap.newer(slot.value_ptr.*)) continue;
+            slot.value_ptr.* = snap;
         }
     }
-    for (winners.values()) |winner| {
-        const snap = winner.snapshot;
-        try unique.append(allocator, snap);
-        if (snap.timestamp_ms >= day_start_ms) files[winner.file].per_file_cost += snap.cost;
-    }
+    try unique.appendSlice(allocator, winners.values());
     var today: f64 = 0;
-    for (files) |file| today += file.per_file_cost;
+    for (unique.items) |snap| {
+        if (snap.timestamp_ms >= day_start_ms) today += snap.cost;
+    }
     timer.lap(.cost);
     const block = computeBlock(unique.items, now_ms, resets_at_ms);
     timer.lap(.block);
@@ -1365,10 +1663,14 @@ const PhaseTimer = struct {
     }
 };
 
-fn fullScan(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, cp: []const u8, timings: ?*PhaseTimings) ScanOutput {
+fn fullScan(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, cp: []const u8, timings: ?*PhaseTimings) !ScanOutput {
+    return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, resets_at_ms, .{ .path = cp }, timings);
+}
+
+fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, target: CacheTarget, timings: ?*PhaseTimings) !ScanOutput {
     var timer = PhaseTimer{ .timings = timings };
     if (timings != null) timer.start = Io.Clock.awake.now(g_io);
-    const infos = collectTranscriptFiles(allocator, projects_path, now_ms);
+    const infos = try collectTranscriptFiles(allocator, projects_path, now_ms);
     timer.lap(.collect);
     var files: std.ArrayList(CachedFileEntry) = .empty;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1377,35 +1679,47 @@ fn fullScan(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, no
     for (infos) |fi| {
         _ = arena.reset(.retain_capacity);
         const tmp = arena.allocator();
-        var f = Io.Dir.openFileAbsolute(g_io, fi.path, .{}) catch continue;
+        var f = Io.Dir.openFileAbsolute(g_io, fi.path, .{}) catch |err| {
+            if (err == error.FileNotFound) continue;
+            return err;
+        };
         defer f.close(g_io);
         var buf: [jsonl_buf_size]u8 = undefined;
         var reader = f.readerStreaming(g_io, jsonlReadBuf(tmp, fi.size, &buf));
         timer.lap(.open);
-        var index = FileIndex{};
-        const parsed = parseJsonlReader(tmp, &reader.interface, &index);
+        var index = FileIndex{ .session_id = Io.Dir.path.stem(fi.path) };
+        const parsed = try parseJsonlReader(tmp, &reader.interface, &index);
         timer.lap(.read_parse);
 
-        const rows = allocator.dupe(Snapshot, index.rows.items) catch return .{ .scan = .{}, .files = &.{} };
-        files.append(allocator, .{
+        const rows = try allocator.dupe(Snapshot, index.rows.items);
+        try files.append(allocator, .{
             .path = fi.path,
             .file_size = fi.size,
             .parsed_size = parsed,
-            .per_file_cost = 0,
             .lifetime_cost = index.lifetimeCost(),
+            .index_hash = index.fingerprint(),
+            .checkpoint = index.checkpoint,
             .snapshots = rows,
-        }) catch return .{ .scan = .{}, .files = &.{} };
+        });
         timer.lap(.copy);
     }
-    const result = aggregate(allocator, files.items, now_ms, day_start_ms, resets_at_ms, &timer) catch return .{ .scan = .{}, .files = &.{} };
-    writeCache(result, files.items, now_s, now_s, day_start_ms, resets_at_ms, cp);
+    const result = try aggregate(allocator, files.items, now_ms, day_start_ms, resets_at_ms, &timer);
+    target.store(.{ .scan = result, .files = files.items, .write_time_s = now_s, .last_full_scan_s = now_s, .day_start_ms = day_start_ms, .window_end_ms = resets_at_ms });
     timer.lap(.write_cache);
-    return .{ .scan = result, .files = files.items };
+    return .{ .scan = result, .files = files.items, .window_end_ms = resets_at_ms };
 }
 
 // ============================================================
 // Tests
 // ============================================================
+
+pub fn scanTranscripts(io: Io, env: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_ms: i64, day_start_ms: i64, resets_at_ms: ?i64, fresh: []const FileInfo) ?ScanOutput {
+    return prepareTranscripts(io, env, allocator, now_ms, day_start_ms, resets_at_ms, fresh, .{});
+}
+
+fn diffScan(allocator: mem.Allocator, cached: CacheResult, now_ms: i64, now_s: i64, day_start_ms: i64, cp: []const u8) ?ScanOutput {
+    return prepareDiff(allocator, cached, now_ms, now_s, day_start_ms, .{ .path = cp });
+}
 
 test "identifyActiveBlock empty entries" {
     var entries = [_]Snapshot{};
@@ -1448,7 +1762,7 @@ test "identical records count once within a file" {
     ;
 
     var index = FileIndex{};
-    parseJsonlContent(alloc, content, &index);
+    try parseJsonlContent(alloc, content, &index);
     try std.testing.expectEqual(@as(usize, 1), index.rows.items.len);
 }
 
@@ -1467,7 +1781,7 @@ test "same-file streaming updates keep the final usage" {
     ;
 
     var index = FileIndex{};
-    parseJsonlContent(alloc, content, &index);
+    try parseJsonlContent(alloc, content, &index);
     try std.testing.expectEqual(@as(usize, 1), index.rows.items.len);
     try std.testing.expectApproxEqAbs(0.003 + 751 * 0.000015, index.rows.items[0].cost, 1e-12);
 }
@@ -1484,7 +1798,7 @@ test "parseJsonlContent same-file invalid duplicate does not clobber entry" {
     ;
 
     var index = FileIndex{};
-    parseJsonlContent(alloc, content, &index);
+    try parseJsonlContent(alloc, content, &index);
     try std.testing.expectEqual(@as(usize, 1), index.rows.items.len);
     try std.testing.expectApproxEqAbs(0.0105, index.rows.items[0].cost, 1e-12);
 }
@@ -1501,7 +1815,7 @@ test "parseJsonlContent no dedup without ids" {
     ;
 
     var index = FileIndex{};
-    parseJsonlContent(alloc, content, &index);
+    try parseJsonlContent(alloc, content, &index);
     try std.testing.expectEqual(@as(usize, 2), index.rows.items.len);
 }
 
@@ -1524,8 +1838,8 @@ test "cache roundtrip with block" {
         .{ .hash = 0xCAFEBABE, .timestamp_ms = 1699990005000, .cost = 2.5 },
     };
     const files = [_]CachedFileEntry{
-        .{ .path = "/tmp/test/file1.jsonl", .file_size = 4096, .per_file_cost = 3.21, .parsed_size = 4096, .snapshots = &snapshots },
-        .{ .path = "/tmp/test/file2.jsonl", .file_size = 8192, .per_file_cost = 9.12, .parsed_size = 8000 },
+        .{ .path = "/tmp/test/file1.jsonl", .file_size = 4096, .parsed_size = 4096, .snapshots = &snapshots },
+        .{ .path = "/tmp/test/file2.jsonl", .file_size = 8192, .parsed_size = 8000 },
     };
     const now_s: i64 = 1700000000;
     const last_full_scan_s: i64 = 1699999900;
@@ -1554,7 +1868,6 @@ test "cache roundtrip with block" {
     try std.testing.expectEqual(@as(usize, 2), result.files.len);
     try std.testing.expectEqualStrings("/tmp/test/file1.jsonl", result.files[0].path);
     try std.testing.expectEqual(@as(i64, 4096), result.files[0].file_size);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.21), result.files[0].per_file_cost, 1e-10);
     try std.testing.expectEqual(@as(i64, 4096), result.files[0].parsed_size);
     try std.testing.expectEqualStrings("/tmp/test/file2.jsonl", result.files[1].path);
     try std.testing.expectEqual(@as(i64, 8192), result.files[1].file_size);
@@ -1627,7 +1940,7 @@ test "writeCache leaves only the renamed cache behind" {
     var tree = try TestTree.init(alloc);
     defer tree.deinit();
     const cp = try tree.path(cache_name);
-    writeCache(.{ .today_cost = 1.0 }, &.{}, 100, 100, 0, null, cp);
+    try std.testing.expect(writeCache(.{ .today_cost = 1.0 }, &.{}, 100, 100, 0, null, cp));
 
     var count: usize = 0;
     var it = tree.tmp.dir.iterate();
@@ -1750,7 +2063,7 @@ test "parseJsonlContent skips invalid json with input_tokens" {
     var entries: std.ArrayList(TranscriptEntry) = .empty;
 
     // Contains "input_tokens" but is not valid JSON
-    parseJsonlContent(alloc, "{broken input_tokens}", &entries);
+    try parseJsonlContent(alloc, "{broken input_tokens}", &entries);
     try std.testing.expectEqual(@as(usize, 0), entries.items.len);
 }
 
@@ -1763,7 +2076,7 @@ test "parseJsonlContent skips entry without timestamp" {
     const line =
         \\{"message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":50}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 0), entries.items.len);
 }
 
@@ -1777,7 +2090,7 @@ test "parseJsonlContent skips entry without usage" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-5"},"note":"input_tokens"}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 0), entries.items.len);
 }
 
@@ -1791,7 +2104,7 @@ test "parseJsonlContent model fallback to unknown" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"usage":{"input_tokens":100,"output_tokens":50}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expectEqualStrings("unknown", entries.items[0].model);
 }
@@ -1820,7 +2133,7 @@ test "parseJsonlReader recovers lines exceeding the reader buffer" {
     var reader = f.readerStreaming(std.testing.io, &rbuf);
 
     var entries: std.ArrayList(TranscriptEntry) = .empty;
-    const parsed = parseJsonlReader(alloc, &reader.interface, &entries);
+    const parsed = try parseJsonlReader(alloc, &reader.interface, &entries);
     try std.testing.expectEqual(@as(i64, @intCast(line.len)), parsed);
 
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
@@ -1862,7 +2175,7 @@ test "diffScan no files changed returns cached result" {
     const cached = CacheResult{
         .scan = .{ .today_cost = 5.0, .block = null },
         .files = &[_]CachedFileEntry{
-            .{ .path = path, .file_size = file_size, .per_file_cost = 5.0, .parsed_size = file_size },
+            .{ .path = path, .file_size = file_size, .parsed_size = file_size },
         },
         .write_time_s = now_s - 10,
         .last_full_scan_s = now_s - 100,
@@ -1890,7 +2203,7 @@ test "diffScan file shrank returns null" {
     const cached = CacheResult{
         .scan = .{ .today_cost = 5.0 },
         .files = &[_]CachedFileEntry{
-            .{ .path = path, .file_size = 99999, .per_file_cost = 5.0, .parsed_size = 99999 },
+            .{ .path = path, .file_size = 99999, .parsed_size = 99999 },
         },
         .write_time_s = now_s - 10,
         .last_full_scan_s = now_s - 100,
@@ -1914,7 +2227,7 @@ test "diffScan file disappeared returns null" {
     const cached = CacheResult{
         .scan = .{ .today_cost = 5.0 },
         .files = &[_]CachedFileEntry{
-            .{ .path = try tree.path("nonexistent.jsonl"), .file_size = 100, .per_file_cost = 5.0, .parsed_size = 100 },
+            .{ .path = try tree.path("nonexistent.jsonl"), .file_size = 100, .parsed_size = 100 },
         },
         .write_time_s = now_s - 10,
         .last_full_scan_s = now_s - 100,
@@ -1963,6 +2276,11 @@ test "planWindow treats a window ending exactly now as over" {
     try std.testing.expect(!plan.reuse_cache);
 }
 
+test "an expired authoritative window cannot resurrect an older cached end or repopulate an empty cache" {
+    try std.testing.expectEqual(WindowPlan{ .reset_ms = null, .reuse_cache = false }, planWindow(200, 100, 100));
+    try std.testing.expectEqual(WindowPlan{ .reset_ms = null, .reuse_cache = true }, planWindow(null, 99, 100));
+}
+
 test "planWindow keeps caching while no window is recorded" {
     const now_ms: i64 = 1_700_000_000_000;
     const plan = planWindow(null, null, now_ms);
@@ -2001,7 +2319,7 @@ test "diffScan file grew recalculates cost" {
     const cached = CacheResult{
         .scan = .{ .today_cost = 1.0 },
         .files = &[_]CachedFileEntry{
-            .{ .path = path, .file_size = old_size, .per_file_cost = 1.0, .lifetime_cost = 1.0, .parsed_size = old_size, .snapshots = &.{.{ .timestamp_ms = day_start_ms, .cost = 1.0, .last_cost = 1.0 }} },
+            .{ .path = path, .file_size = old_size, .lifetime_cost = 1.0, .parsed_size = old_size, .snapshots = &.{.{ .timestamp_ms = day_start_ms, .cost = 1.0, .last_cost = 1.0 }} },
         },
         .write_time_s = now_s - 10,
         .last_full_scan_s = now_s - 100,
@@ -2032,7 +2350,7 @@ test "diffScan skips appended rows without usage" {
     const cached = CacheResult{
         .scan = .{},
         .files = &[_]CachedFileEntry{
-            .{ .path = path, .file_size = old_size, .per_file_cost = 0, .parsed_size = old_size },
+            .{ .path = path, .file_size = old_size, .parsed_size = old_size },
         },
         .write_time_s = now_s - 10,
         .last_full_scan_s = now_s - 100,
@@ -2071,7 +2389,7 @@ test "diffScan opens a previously empty window on its first entry" {
         // block=null simulates "window just reset, no in-window usage yet at last fullScan"
         .scan = .{ .today_cost = 0.0, .block = null },
         .files = &[_]CachedFileEntry{
-            .{ .path = path, .file_size = old_size, .per_file_cost = 0.0, .parsed_size = old_size },
+            .{ .path = path, .file_size = old_size, .parsed_size = old_size },
         },
         .write_time_s = now_s - 60,
         .last_full_scan_s = now_s - 60,
@@ -2102,7 +2420,7 @@ test "diffScan keeps cached null block when no files changed (no false fullScan)
     const cached = CacheResult{
         .scan = .{ .today_cost = 0.0, .block = null },
         .files = &[_]CachedFileEntry{
-            .{ .path = path, .file_size = file_size, .per_file_cost = 0.0, .parsed_size = file_size },
+            .{ .path = path, .file_size = file_size, .parsed_size = file_size },
         },
         .write_time_s = now_s - 60,
         .last_full_scan_s = now_s - 60,
@@ -2147,7 +2465,7 @@ test "diffScan replaces cached streaming placeholder instead of double counting"
 
     // Scan 1 (full): only the placeholder snapshot exists yet.
     try createTmpFile(file_path, placeholder ++ "\n");
-    _ = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    _ = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
 
     // The finalized line lands after the cache was written.
     try createTmpFile(file_path, placeholder ++ "\n" ++ final ++ "\n");
@@ -2202,7 +2520,7 @@ test "diffScan replaces snapshot even when many messages interleave before final
     const day_start_ms: i64 = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
     const now_ms: i64 = day_start_ms + 12 * 3600 * 1000;
     const now_s = @divFloor(now_ms, @as(i64, 1000));
-    _ = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    _ = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
 
     // A newer snapshot of msg_x lands after the cache was written.
     try content.writer.writeAll(
@@ -2245,7 +2563,7 @@ test "diffScan counts a replay of old history once" {
     const now_s = @divFloor(now_ms, @as(i64, 1000));
 
     try createTmpFile(file_path, m1 ++ "\n" ++ m2 ++ "\n");
-    _ = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    _ = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
 
     // Replay of m1 appended verbatim: its timestamp regresses 5 minutes below
     // the file's last counted entry.
@@ -2255,7 +2573,7 @@ test "diffScan counts a replay of old history once" {
     const p = pricing.findPricing("claude-sonnet-4-5-20250929").?;
     const expected = pricing.calculateEntryCost(p, .{ .input_tokens = 100_000, .output_tokens = 500 }) +
         pricing.calculateEntryCost(p, .{ .input_tokens = 2000, .output_tokens = 300 });
-    const rescanned = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    const rescanned = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
     try std.testing.expectApproxEqAbs(expected, rescanned.today_cost, 1e-9);
     try std.testing.expectApproxEqAbs(expected, diff.scan.today_cost, 1e-9);
 }
@@ -2271,7 +2589,7 @@ test "parseJsonlContent parses speed fast" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50,"speed":"fast"}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expect(entries.items[0].usage.is_fast);
 }
@@ -2285,7 +2603,7 @@ test "parseJsonlContent opus 4.8 fast flows through entryCost at fast rates" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-opus-4-8","usage":{"input_tokens":100,"output_tokens":50,"speed":"fast"}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expect(entries.items[0].usage.is_fast);
     // 100 * 1e-5 (fast.input) + 50 * 5e-5 (fast.output) = 0.001 + 0.0025 = 0.0035
@@ -2302,7 +2620,7 @@ test "parseJsonlContent speed non-fast is false" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50,"speed":"standard"}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expect(!entries.items[0].usage.is_fast);
 }
@@ -2316,7 +2634,7 @@ test "parseJsonlContent no speed field is false" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":50}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expect(!entries.items[0].usage.is_fast);
 }
@@ -2514,7 +2832,7 @@ test "fullScan today cost counts entries from the day start on and prices unknow
     ;
     try createTmpFile(try tree.path("projects/proj/session.jsonl"), content);
 
-    const result = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, try tree.path("cache.bin"));
+    const result = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, try tree.path("cache.bin"));
     const p = pricing.findPricing("claude-sonnet-4-5-20250929").?;
     const one = pricing.calculateEntryCost(p, .{ .input_tokens = 1000, .output_tokens = 500 });
     try std.testing.expectApproxEqAbs(2 * one, result.today_cost, 1e-10);
@@ -2546,7 +2864,7 @@ test "fullScan lifetime_cost spans past days and dedups within the file only" {
 
     const day_start_ms: i64 = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
     const now_ms: i64 = day_start_ms + 12 * 3600 * 1000;
-    const result = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    const result = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
 
     const p = pricing.findPricing("claude-sonnet-4-5-20250929").?;
     const c1 = pricing.calculateEntryCost(p, .{ .input_tokens = 1000, .output_tokens = 100 });
@@ -2561,8 +2879,8 @@ test "fullScan lifetime_cost spans past days and dedups within the file only" {
     try std.testing.expectApproxEqAbs(c1 + c2, a.lifetime_cost, 1e-12);
     try std.testing.expectApproxEqAbs(c2 + c3, b.lifetime_cost, 1e-12);
     // Whichever file the scan reached first, the direct parse agrees.
-    try std.testing.expectApproxEqAbs(a.lifetime_cost, parseFileLifetimeCost(std.testing.io, alloc, a_path).?.cost, 1e-12);
-    try std.testing.expectApproxEqAbs(b.lifetime_cost, parseFileLifetimeCost(std.testing.io, alloc, b_path).?.cost, 1e-12);
+    try std.testing.expectApproxEqAbs(a.lifetime_cost, parseFileCostSince(std.testing.io, alloc, a_path, 0).?.cost, 1e-12);
+    try std.testing.expectApproxEqAbs(b.lifetime_cost, parseFileCostSince(std.testing.io, alloc, b_path, 0).?.cost, 1e-12);
 }
 
 test "diffScan lifetime_cost replaces a streaming snapshot and keeps past days" {
@@ -2591,7 +2909,7 @@ test "diffScan lifetime_cost replaces a streaming snapshot and keeps past days" 
     const now_s = @divFloor(now_ms, @as(i64, 1000));
 
     try createTmpFile(file_path, yesterday ++ "\n" ++ placeholder ++ "\n");
-    _ = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    _ = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
     try createTmpFile(file_path, yesterday ++ "\n" ++ placeholder ++ "\n" ++ final ++ "\n");
     const cached = readCache(alloc, cp) orelse return error.TestUnexpectedResult;
     const result = diffScan(alloc, cached, now_ms, now_s, day_start_ms, cp) orelse
@@ -2602,7 +2920,7 @@ test "diffScan lifetime_cost replaces a streaming snapshot and keeps past days" 
         pricing.calculateEntryCost(p, .{ .input_tokens = 100_000, .output_tokens = 751 });
     const entry = findCachedFile(result.files, file_path) orelse return error.TestUnexpectedResult;
     try std.testing.expectApproxEqAbs(expected, entry.lifetime_cost, 1e-9);
-    try std.testing.expectApproxEqAbs(expected, parseFileLifetimeCost(std.testing.io, alloc, file_path).?.cost, 1e-9);
+    try std.testing.expectApproxEqAbs(expected, parseFileCostSince(std.testing.io, alloc, file_path, 0).?.cost, 1e-9);
 }
 
 test "an appended copy of another file's request counts once beyond the cached tail" {
@@ -2637,7 +2955,7 @@ test "an appended copy of another file's request counts once beyond the cached t
     try createTmpFile(target, shared ++ "\n");
     const fresh = [_]FileInfo{.{ .path = target, .size = statFileSize(target) }};
     const updated = scanTranscripts(io, &env, alloc, now_ms + 1000, day_start, null, &fresh).?;
-    const full = benchFullScan(io, alloc, try tree.path("projects"), now_ms + 1000, day_start, try tree.path("check.bin"));
+    const full = try benchFullScan(io, alloc, try tree.path("projects"), now_ms + 1000, day_start, try tree.path("check.bin"));
     try std.testing.expectApproxEqAbs(original.scan.today_cost, full.today_cost, 1e-12);
     try std.testing.expectApproxEqAbs(full.today_cost, updated.scan.today_cost, 1e-12);
     try std.testing.expectApproxEqAbs(full.block.?.cost, updated.scan.block.?.cost, 1e-12);
@@ -2668,7 +2986,7 @@ test "an older replay preserves the global snapshot across midnight and updates 
     g_io = io;
     try createTmpFile(a, before ++ "\n");
     try createTmpFile(b, "");
-    const first = fullScan(alloc, projects, now, now_s, day, day + block_duration_ms, cp, null);
+    const first = try fullScan(alloc, projects, now, now_s, day, day + block_duration_ms, cp, null);
     try std.testing.expectEqual(0, first.scan.today_cost);
     try std.testing.expectEqual(null, first.scan.block);
 
@@ -2677,17 +2995,18 @@ test "an older replay preserves the global snapshot across midnight and updates 
     try std.testing.expectApproxEqAbs(0.03, first_diff.scan.today_cost, 1e-12);
     try createTmpFile(b, after ++ "\n" ++ before ++ "\n");
     const diff = diffScan(alloc, readCache(alloc, cp).?, now, now_s, day, cp).?;
-    const full = fullScan(alloc, projects, now, now_s, day, day + block_duration_ms, cp, null);
+    const full = try fullScan(alloc, projects, now, now_s, day, day + block_duration_ms, cp, null);
     for ([_]ScanOutput{ diff, full }) |result| {
         try std.testing.expectApproxEqAbs(0.03, result.scan.today_cost, 1e-12);
         try std.testing.expectApproxEqAbs(0.03, result.scan.block.?.cost, 1e-12);
-        try std.testing.expectApproxEqAbs(0.03, findCachedFile(result.files, b).?.per_file_cost, 1e-12);
         try std.testing.expectApproxEqAbs(0.30, findCachedFile(result.files, b).?.lifetime_cost, 1e-12);
+        try std.testing.expectApproxEqAbs(0.30, findCachedFile(result.files, b).?.costSince(day - 60000).?, 1e-12);
     }
-    try std.testing.expectApproxEqAbs(0.30, parseFileLifetimeCost(io, alloc, b).?.cost, 1e-12);
+    try std.testing.expectApproxEqAbs(0.30, parseFileCostSince(io, alloc, b, 0).?.cost, 1e-12);
+    try std.testing.expectApproxEqAbs(0.30, parseFileCostSince(io, alloc, b, day - 60000).?.cost, 1e-12);
 }
 
-test "oversized indexes cache totals and rescan on growth" {
+test "large indexes stay incremental and an omitted index is rebuilt without rediscovery" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -2700,7 +3019,7 @@ test "oversized indexes cache totals and rescan on growth" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1000}}}
     ++ "\n";
-    const count = cache_max_bytes / @sizeOf(Snapshot);
+    const count = 32769;
     const data = try alloc.alloc(u8, count * line.len);
     for (0..count) |i| @memcpy(data[i * line.len ..][0..line.len], line);
     try createTmpFile(path, data);
@@ -2710,11 +3029,15 @@ test "oversized indexes cache totals and rescan on growth" {
     try env.put("CLAUDE_CONFIG_DIR", tree.root);
     const initial = scanTranscripts(io, &env, alloc, now, day, null, &.{}).?;
     const cached = readCache(alloc, cp).?;
-    try std.testing.expectEqual(null, cached.files[0].snapshots);
+    try std.testing.expectEqual(count, cached.files[0].snapshots.?.len);
     try std.testing.expect(statFileSize(cp) < cache_max_bytes);
     const hit = scanTranscripts(io, &env, alloc, now + 1000, day, null, &.{}).?;
     try std.testing.expectEqual(initial.scan.today_cost, hit.scan.today_cost);
     try std.testing.expectEqual(cached.write_time_s, readCache(alloc, cp).?.write_time_s);
+
+    const partial = try alloc.dupe(CachedFileEntry, cached.files);
+    partial[0].snapshots = null;
+    try std.testing.expect(writeCache(cached.scan, partial, cached.write_time_s, cached.last_full_scan_s, day, null, cp));
 
     var file = try Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only });
     defer file.close(io);
@@ -2722,7 +3045,23 @@ test "oversized indexes cache totals and rescan on growth" {
     const fresh = [_]FileInfo{.{ .path = path, .size = statFileSize(path) }};
     const grown = scanTranscripts(io, &env, alloc, now + 2000, day, null, &fresh).?;
     try std.testing.expectApproxEqAbs(0.003 * @as(f64, @floatFromInt(count + 1)), grown.scan.today_cost, 1e-9);
-    try std.testing.expectEqual(@divFloor(now + 2000, 1000), readCache(alloc, cp).?.last_full_scan_s);
+    try std.testing.expectEqual(cached.last_full_scan_s, readCache(alloc, cp).?.last_full_scan_s);
+}
+
+test "an oversized file leaves cache space for smaller indexes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const too_many = try a.alloc(Snapshot, cache_max_bytes / @sizeOf(Snapshot));
+    const files = [_]CachedFileEntry{
+        .{ .path = "large", .file_size = 100, .parsed_size = 100, .snapshots = too_many },
+        .{ .path = "small", .file_size = 10, .parsed_size = 10, .snapshots = &.{.{ .cost = 1, .timestamp_ms = 1 }} },
+    };
+    var w: Io.Writer.Allocating = .init(a);
+    try serializeCacheBytes(&w.writer, .{}, &files, 5, 5, 1, null);
+    const back = parseCacheBytes(a, w.written()).?;
+    try std.testing.expect(back.files[0].snapshots == null);
+    try std.testing.expectEqual(@as(usize, 1), back.files[1].snapshots.?.len);
 }
 
 test "cross-file snapshots prefer the latest timestamp then cost in either file order" {
@@ -2752,7 +3091,7 @@ test "cross-file snapshots prefer the latest timestamp then cost in either file 
         for ([_]bool{ false, true }) |swap| {
             try createTmpFile(if (swap) b else a, expensive ++ "\n");
             try createTmpFile(if (swap) a else b, cheap);
-            const result = benchFullScan(io, alloc, projects, now, day, cp);
+            const result = try benchFullScan(io, alloc, projects, now, day, cp);
             try std.testing.expectApproxEqAbs(expected, result.today_cost, 1e-12);
             try std.testing.expectApproxEqAbs(expected, result.block.?.cost, 1e-12);
             const files = readCache(alloc, cp).?.files;
@@ -2786,10 +3125,9 @@ test "diffScan replaces a streaming snapshot first counted as a cross-file dupli
     const day_start_ms: i64 = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
     const now_ms: i64 = day_start_ms + 12 * 3600 * 1000;
     const now_s = @divFloor(now_ms, @as(i64, 1000));
-    _ = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    _ = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
 
     const cached = readCache(alloc, cp) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(findCachedFile(cached.files, a_path).?.per_file_cost > 0);
     try createTmpFile(b_path, placeholder ++ "\n" ++ final ++ "\n");
 
     const result = diffScan(alloc, cached, now_ms, now_s, day_start_ms, cp) orelse
@@ -2798,10 +3136,8 @@ test "diffScan replaces a streaming snapshot first counted as a cross-file dupli
     const expected = pricing.calculateEntryCost(p, .{ .input_tokens = 100_000, .output_tokens = 751 });
     const entry = findCachedFile(result.files, b_path) orelse return error.TestUnexpectedResult;
     try std.testing.expectApproxEqAbs(expected, entry.lifetime_cost, 1e-9);
-    try std.testing.expectApproxEqAbs(parseFileLifetimeCost(std.testing.io, alloc, b_path).?.cost, entry.lifetime_cost, 1e-9);
-    try std.testing.expectApproxEqAbs(expected, entry.per_file_cost, 1e-9);
-    try std.testing.expectEqual(0, findCachedFile(result.files, a_path).?.per_file_cost);
-    const full = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    try std.testing.expectApproxEqAbs(parseFileCostSince(std.testing.io, alloc, b_path, 0).?.cost, entry.lifetime_cost, 1e-9);
+    const full = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
     try std.testing.expectApproxEqAbs(full.today_cost, result.scan.today_cost, 1e-9);
     try std.testing.expectApproxEqAbs(full.block.?.cost, result.scan.block.?.cost, 1e-9);
     try std.testing.expectApproxEqAbs(expected, result.scan.today_cost, 1e-9);
@@ -2956,7 +3292,7 @@ fn expectPartialLineResumed(first_scan: enum { full, diff }) !void {
     ;
     try f.writeStreamingAll(io, line ++ "\n");
     if (first_scan == .diff) {
-        _ = benchFullScan(io, alloc, projects, full_scan_ms, day_start_ms, cp);
+        _ = try benchFullScan(io, alloc, projects, full_scan_ms, day_start_ms, cp);
     }
     const cut = line.len / 2;
     try f.writeStreamingAll(io, line[0..cut]);
@@ -2973,7 +3309,7 @@ fn expectPartialLineResumed(first_scan: enum { full, diff }) !void {
     fresh[0].size = statFileSize(path);
     const resumed = scanTranscripts(io, &env, alloc, now_ms + 2000, day_start_ms, null, &fresh).?;
     try std.testing.expectEqual(expected_full_s, readCache(alloc, cp).?.last_full_scan_s);
-    const full = benchFullScan(io, alloc, projects, now_ms + 2000, day_start_ms, cp);
+    const full = try benchFullScan(io, alloc, projects, now_ms + 2000, day_start_ms, cp);
     try std.testing.expectApproxEqAbs(0.60, full.today_cost, 1e-12);
     try std.testing.expectApproxEqAbs(full.today_cost, resumed.scan.today_cost, 1e-12);
 }
@@ -2985,8 +3321,8 @@ test "truncated caches cannot serve partial file indexes" {
 
     const scan = ScanResult{ .today_cost = 1.0 };
     const files = [_]CachedFileEntry{
-        .{ .path = "/tmp/f1.jsonl", .file_size = 100, .per_file_cost = 0.5, .parsed_size = 100 },
-        .{ .path = "/tmp/f2.jsonl", .file_size = 200, .per_file_cost = 0.5, .parsed_size = 200 },
+        .{ .path = "/tmp/f1.jsonl", .file_size = 100, .parsed_size = 100 },
+        .{ .path = "/tmp/f2.jsonl", .file_size = 200, .parsed_size = 200 },
     };
     const day_start_ms: i64 = 1699920000000;
     try serializeCacheBytes(&aw.writer, scan, &files, 100, 100, day_start_ms, null);
@@ -3004,7 +3340,7 @@ test "cache path length zero roundtrip" {
 
     const scan = ScanResult{ .today_cost = 0.5 };
     const files = [_]CachedFileEntry{
-        .{ .path = "", .file_size = 0, .per_file_cost = 0, .parsed_size = 0 },
+        .{ .path = "", .file_size = 0, .parsed_size = 0 },
     };
     const day_start_ms: i64 = 1699920000000;
     try serializeCacheBytes(&aw.writer, scan, &files, 100, 100, day_start_ms, null);
@@ -3129,7 +3465,7 @@ test "parseJsonlContent realistic Claude schema with content array" {
     const line =
         \\{"parentUuid":"par-1","isSidechain":false,"userType":"external","cwd":"/tmp","sessionId":"ses-1","version":"2.0.0","type":"assistant","uuid":"uid-1","timestamp":"2025-06-15T10:00:00Z","requestId":"req-1","message":{"id":"msg-1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"hello with } and ] and \"quoted\""},{"type":"tool_use","id":"toolu-1","name":"Edit","input":{"path":"/x","old":"a","new":"b"}}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1234,"output_tokens":567,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expectEqual(@as(i64, 1234), entries.items[0].usage.input_tokens);
     try std.testing.expectEqual(@as(i64, 567), entries.items[0].usage.output_tokens);
@@ -3199,7 +3535,7 @@ test "parseJsonlContent golden table" {
         defer arena.deinit();
         const alloc = arena.allocator();
         var entries: std.ArrayList(TranscriptEntry) = .empty;
-        parseJsonlContent(alloc, c.line, &entries);
+        try parseJsonlContent(alloc, c.line, &entries);
 
         try std.testing.expectEqual(@as(usize, 1), entries.items.len);
         const e = entries.items[0];
@@ -3224,7 +3560,7 @@ test "parseJsonlContent counts advisor_message iteration on top of the main mode
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":1198,"cache_read_input_tokens":171260,"cache_creation_input_tokens":5628,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5628},"iterations":[{"input_tokens":2,"output_tokens":561,"cache_read_input_tokens":82816,"cache_creation_input_tokens":5628,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5628},"type":"message"},{"input_tokens":90249,"output_tokens":15417,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"advisor_message","model":"claude-fable-5"}],"speed":"standard"}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
 
     const opus = pricing.findPricing("claude-opus-5").?;
@@ -3249,7 +3585,7 @@ test "parseJsonlContent message-only iterations do not double count the main mod
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":100,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"iterations":[{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":100,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"type":"message"}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
 
     const opus = pricing.findPricing("claude-opus-5").?;
@@ -3273,7 +3609,7 @@ test "parseJsonlContent takes the cache_creation split from summed message itera
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":1198,"cache_read_input_tokens":0,"cache_creation_input_tokens":7819,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5628},"iterations":[{"input_tokens":2,"output_tokens":561,"cache_creation_input_tokens":5628,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5628},"type":"message"},{"input_tokens":2,"output_tokens":637,"cache_creation_input_tokens":2191,"cache_creation":{"ephemeral_5m_input_tokens":2191,"ephemeral_1h_input_tokens":0},"type":"message"}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     try std.testing.expectEqual(@as(i64, 2191), entries.items[0].usage.cache_creation_5m_input_tokens);
     try std.testing.expectEqual(@as(i64, 5628), entries.items[0].usage.cache_creation_1h_input_tokens);
@@ -3307,7 +3643,7 @@ test "parseJsonlContent keeps the outer cache_creation when iterations do not re
 
     for (cases) |c| {
         var entries: std.ArrayList(TranscriptEntry) = .empty;
-        parseJsonlContent(alloc, c.line, &entries);
+        try parseJsonlContent(alloc, c.line, &entries);
         try std.testing.expectEqual(@as(usize, 1), entries.items.len);
         try std.testing.expectEqual(@as(i64, 0), entries.items[0].usage.cache_creation_5m_input_tokens);
         try std.testing.expectEqual(@as(i64, 5628), entries.items[0].usage.cache_creation_1h_input_tokens);
@@ -3324,7 +3660,7 @@ test "parseJsonlContent counts two advisor_message iterations at their own rates
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":10,"iterations":[{"input_tokens":1000,"output_tokens":200,"type":"advisor_message","model":"claude-fable-5"},{"input_tokens":3000,"output_tokens":400,"type":"advisor_message","model":"claude-opus-5"}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
 
     const fable = pricing.findPricing("claude-fable-5").?;
@@ -3345,7 +3681,7 @@ test "parseJsonlContent unknown iteration type is ignored and disables the split
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":10,"cache_creation_input_tokens":7819,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5628},"iterations":[{"input_tokens":2,"output_tokens":5,"cache_creation_input_tokens":7819,"cache_creation":{"ephemeral_5m_input_tokens":2191,"ephemeral_1h_input_tokens":5628},"type":"message"},{"input_tokens":0,"output_tokens":0,"type":"future_message","model":"claude-fable-5"}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
     const e = entries.items[0];
     try std.testing.expectApproxEqAbs(0, e.advisor_cost, 1e-12);
@@ -3365,7 +3701,7 @@ test "entryCost returns the advisor cost when the main model is unpriced" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"some-future-model","usage":{"input_tokens":4,"output_tokens":10,"iterations":[{"input_tokens":1000,"output_tokens":200,"type":"advisor_message","model":"claude-fable-5"}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
 
     const fable = pricing.findPricing("claude-fable-5").?;
@@ -3385,7 +3721,7 @@ test "parseJsonlContent streaming placeholder is replaced by the advisor-carryin
     ++ "\n" ++
         \\{"timestamp":"2025-06-15T10:00:05Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":1198,"iterations":[{"input_tokens":4,"output_tokens":1198,"type":"message"},{"input_tokens":1000,"output_tokens":200,"type":"advisor_message","model":"claude-fable-5"}]}}}
     ++ "\n";
-    parseJsonlContent(alloc, content, &index);
+    try parseJsonlContent(alloc, content, &index);
     try std.testing.expectEqual(@as(usize, 1), index.rows.items.len);
 
     const opus = pricing.findPricing("claude-opus-5").?;
@@ -3418,7 +3754,7 @@ test "diffScan replaces the placeholder with the advisor-inclusive final line" {
     const now_s = @divFloor(now_ms, @as(i64, 1000));
 
     try createTmpFile(file_path, placeholder ++ "\n");
-    _ = benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
+    _ = try benchFullScan(std.testing.io, alloc, projects, now_ms, day_start_ms, cp);
 
     try createTmpFile(file_path, placeholder ++ "\n" ++ final ++ "\n");
     const cached = readCache(alloc, cp) orelse return error.TestUnexpectedResult;
@@ -3441,7 +3777,7 @@ test "parseJsonlContent malformed iterations array drops the line" {
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":10,"iterations":[}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 0), entries.items.len);
 }
 
@@ -3454,7 +3790,7 @@ test "parseJsonlContent iteration with null cache_creation keeps the aggregate" 
     const line =
         \\{"timestamp":"2025-06-15T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5","usage":{"input_tokens":4,"output_tokens":10,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":300,"ephemeral_1h_input_tokens":0},"iterations":[{"input_tokens":4,"output_tokens":10,"cache_creation_input_tokens":300,"cache_creation":null,"type":"message"},{"input_tokens":1000,"output_tokens":200,"cache_creation_input_tokens":500,"cache_creation":null,"type":"advisor_message","model":"claude-fable-5"}]}}}
     ;
-    parseJsonlContent(alloc, line, &entries);
+    try parseJsonlContent(alloc, line, &entries);
     try std.testing.expectEqual(@as(usize, 1), entries.items.len);
 
     // The advisor element's 500 aggregate cache-creation tokens are priced.
@@ -3468,4 +3804,24 @@ test "parseJsonlContent iteration with null cache_creation keeps the aggregate" 
     // The message element's aggregate still reconciles, so the split holds.
     try std.testing.expectEqual(@as(i64, 300), entries.items[0].usage.cache_creation_5m_input_tokens);
     try std.testing.expectEqual(@as(i64, 0), entries.items[0].usage.cache_creation_1h_input_tokens);
+}
+
+test "an allocation failure in a full scan leaves the last successful cache intact" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(a);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    try createTmpFile(try tree.path("projects/p/s.jsonl"),
+        \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":1000}}}
+    );
+    const day = time.daysFromCivil(2025, 6, 15) * 86400000;
+    const projects = try tree.path("projects");
+    const cp = try tree.path(cache_name);
+    const good = try benchFullScan(io, a, projects, day + 1000, day, cp);
+    try std.testing.expect(good.today_cost > 0);
+    try std.testing.expectError(error.OutOfMemory, benchFullScan(io, std.testing.failing_allocator, projects, day + 2000, day, cp));
+    try std.testing.expectEqual(good.today_cost, readCache(a, cp).?.scan.today_cost);
 }

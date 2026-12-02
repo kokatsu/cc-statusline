@@ -57,9 +57,21 @@ Add to `~/.claude/settings.json`:
   "statusLine": {
     "type": "command",
     "command": "/path/to/cc-statusline"
+  },
+  "hooks": {
+    "SessionStart": [{
+      "matcher": "startup|resume|clear",
+      "hooks": [{ "type": "command", "command": "/path/to/cc-statusline" }]
+    }]
   }
 }
 ```
+
+The optional synchronous `SessionStart` hook records a timestamp. When Claude Code reports zero cost
+after a restart, this timestamp lets cc-statusline exclude older requests from the correction even
+on the first status line. A restored paid session can also use a recent matching `cost-state`
+checkpoint from its transcript. Without either signal or a prior observation, the correction keeps
+the full transcript as its baseline. Logged requests always count toward the day they occurred.
 
 ## Configuration
 
@@ -211,6 +223,13 @@ export CLAUDE_CONFIG_DIR=/path/to/config
 
 ```sh
 zig build test
+```
+
+The Linux concurrency test uses a FIFO to pause a scan and `flock` to check its session lock.
+
+```sh
+zig build -Doptimize=ReleaseFast
+timeout 15s sh scripts/test-session-order.sh zig-out/bin/cc-statusline
 ```
 
 ## Benchmark
