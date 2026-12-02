@@ -106,8 +106,8 @@ pub fn floorToHourMs(ms: i64) i64 {
 // TZif parser (pure Zig, no libc dependency)
 // ============================================================
 
-/// Resolve the current UTC offset and the start of the local date from TZ,
-/// falling back to /etc/localtime and then UTC.
+/// Resolve the current UTC offset and the start of the local date from TZ and
+/// TZDIR, falling back to /etc/localtime and then UTC.
 pub fn getLocalDay(io: Io, env_map: *const std.process.Environ.Map, allocator: std.mem.Allocator, now_s: i64) LocalDay {
     if (env_map.get("TZ")) |tz_raw| {
         const tz = if (tz_raw.len > 0 and tz_raw[0] == ':') tz_raw[1..] else tz_raw;
@@ -117,8 +117,10 @@ pub fn getLocalDay(io: Io, env_map: *const std.process.Environ.Map, allocator: s
             if (readTzifDay(io, allocator, tz, now_s)) |day| return day;
         }
 
-        var buf: [256]u8 = undefined;
-        const path = mem.print(&buf, "/usr/share/zoneinfo/{s}", .{tz}) catch null;
+        const tzdir = env_map.get("TZDIR") orelse "";
+        const zoneinfo = if (tzdir.len > 0) tzdir else "/usr/share/zoneinfo";
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = mem.print(&buf, "{s}/{s}", .{ zoneinfo, tz }) catch null;
         if (path) |p| {
             if (readTzifDay(io, allocator, p, now_s)) |day| return day;
         }
@@ -181,7 +183,7 @@ fn readUint(s: []const u8, pos: *usize) ?i32 {
 }
 
 fn readTzifDay(io: Io, allocator: std.mem.Allocator, path: []const u8, now_s: i64) ?LocalDay {
-    const f = Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    const f = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer f.close(io);
     var buf: [4096]u8 = undefined;
     var reader = f.readerStreaming(io, &buf);
@@ -403,6 +405,27 @@ test "getLocalDay honors a fixed-offset TZ" {
     try std.testing.expectEqual(LocalDay{ .utc_offset_s = 32400, .start_ms = -32400000 }, getLocalDay(std.testing.io, &env, std.testing.allocator, 0));
     try env.put("TZ", "UTC");
     try std.testing.expectEqual(LocalDay{ .utc_offset_s = 0, .start_ms = 0 }, getLocalDay(std.testing.io, &env, std.testing.allocator, 0));
+}
+
+test "getLocalDay resolves named zones under TZDIR" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tree = try @import("test_tree.zig").TestTree.init(allocator);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "Custom");
+    var data: [54]u8 = @splat(0);
+    @memcpy(data[0..4], "TZif");
+    data[39] = 1;
+    data[43] = 4;
+    mem.writeInt(i32, data[44..48], 20700, .big);
+    @memcpy(data[50..54], "NPT\x00");
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "Custom/Zone", .data = &data });
+
+    var env: std.process.Environ.Map = .init(allocator);
+    defer env.deinit();
+    try env.put("TZ", "Custom/Zone");
+    try env.put("TZDIR", tree.root);
+    try std.testing.expectEqual(LocalDay.fixed(0, 20700), getLocalDay(io, &env, allocator, 0));
 }
 
 test "fixed UTC day" {
