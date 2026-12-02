@@ -144,6 +144,21 @@ other cost here it is a list-price estimate.
 
 ### Cost Line
 
+To reconcile historical sessions, pass the local export of received `api_request` events and the
+main transcript of each session to the comparison script.
+
+```sh
+node scripts/reconcile-cost.mjs --telemetry /path/to/api_request.jsonl \
+  --timezone Asia/Tokyo /path/to/session-a.jsonl /path/to/session-b.jsonl
+```
+
+The CSV groups requests by local date and by the last saved cost checkpoint's start time.
+It matches a session's main and nested subagent requests to events using model, token counts
+and a five-minute timestamp tolerance. `event_only_usd` sums received events with no matching
+transcript request and a known price. `event_only_unpriced` counts unmatched events whose price
+is missing. Ambiguous matches and transcript-only requests have separate counts. The tool
+requires Node.js 24 and writes CSV to stdout.
+
 The cost line (💰) is shown by default. Set `CC_STATUSLINE_SHOW_COST=0` to hide it, for example
 when another widget already shows the same number:
 
