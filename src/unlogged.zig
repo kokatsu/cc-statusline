@@ -1662,8 +1662,10 @@ fn displayIncrements(io: Io, allocator: mem.Allocator, stored: StoredState, path
 }
 
 /// Adds live sessions' increments to both windows of the same scan.
-pub fn reconciledCost(io: Io, allocator: std.mem.Allocator, config_dir: []const u8, snapshot: scan.ScanOutput, now_ms: i64, day_start_ms: i64) ?types.ScanResult {
+pub fn reconciledCost(io: Io, allocator: std.mem.Allocator, config_dir: []const u8, snapshot: scan.ScanOutput, now_ms: i64, day_start_ms: i64) types.ScanResult {
     const result = snapshot.scan;
+    // Reconciliation cannot tell an unreadable transcript from one with no usage.
+    if (!snapshot.complete) return result;
     const dir_path = allocator.print("{s}/{s}", .{ config_dir, dir_name }) catch return result;
     var dir = Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return result;
     defer dir.close(io);
@@ -1680,7 +1682,7 @@ pub fn reconciledCost(io: Io, allocator: std.mem.Allocator, config_dir: []const 
 
         const path = allocator.print("{s}/{s}", .{ dir_path, entry.name }) catch continue;
         const stored = stateForDisplay(io, allocator, path, now_ms) orelse continue;
-        const increments = displayIncrements(io, allocator, stored, path, snapshot.files, now_ms) catch return null;
+        const increments = displayIncrements(io, allocator, stored, path, snapshot.files, now_ms) catch continue;
         for (increments) |inc| {
             if (inc.timestamp_ms >= day_start_ms) today += inc.amount;
             if (result.block) |b| {
@@ -1703,7 +1705,48 @@ pub fn reconciledCost(io: Io, allocator: std.mem.Allocator, config_dir: []const 
 // ============================================================
 
 fn withUnlogged(io: Io, allocator: mem.Allocator, config_dir: []const u8, result: types.ScanResult, now_ms: i64, day_start_ms: i64) types.ScanResult {
-    return reconciledCost(io, allocator, config_dir, .{ .scan = result, .files = &.{} }, now_ms, day_start_ms).?;
+    return reconciledCost(io, allocator, config_dir, .{ .scan = result, .files = &.{} }, now_ms, day_start_ms);
+}
+
+test "cost display keeps healthy sessions when one transcript disappears during reconciliation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(a);
+    defer tree.deinit();
+    const now = realNowMs();
+
+    for ([_][]const u8{ "good", "missing" }) |id| {
+        const path = try tree.path(try a.print("{s}.jsonl", .{id}));
+        const files: []const scan.FileInfo = &.{.{ .path = path, .size = 0 }};
+        const tracked: []const scan.CachedFileEntry = &.{.{
+            .path = path,
+            .file_size = 0,
+            .parsed_size = 0,
+            .index_hash = 1,
+        }};
+        record(io, a, tree.root, id, path, .{ .total = 0 }, files, tracked, now);
+        record(io, a, tree.root, id, path, .{ .total = 0.12 }, files, tracked, now + 1);
+    }
+
+    const result = reconciledCost(io, a, tree.root, .{
+        .scan = .{ .today_cost = 0.30, .block = .{
+            .cost = 0.30,
+            .start_ms = now,
+            .end_ms = now + 1000,
+            .burn_rate_per_hr = 0,
+        } },
+        .files = &.{.{
+            .path = try tree.path("missing.jsonl"),
+            .file_size = 10,
+            .parsed_size = 10,
+            .lifetime_cost = 0.30,
+            .snapshots = null,
+            .index_hash = 2,
+        }},
+    }, now + 2, now);
+    try expectWindows(result, 0.42, 0.42);
 }
 
 test "a shared scan cancels only the owner's current-period correction in its original time window" {
@@ -1781,7 +1824,7 @@ test "daily and block displays conserve each session's charges in all 24 interle
                     log_next[i] = !log_next[i];
                     const logged = files[0].lifetime_cost + files[1].lifetime_cost;
                     const totals: types.ScanResult = .{ .today_cost = logged, .block = .{ .cost = logged, .start_ms = t, .end_ms = t + 1000, .burn_rate_per_hr = 0 } };
-                    const out = reconciledCost(io, a, tree.root, .{ .scan = totals, .files = &files }, at, t) orelse return error.TestUnexpectedResult;
+                    const out = reconciledCost(io, a, tree.root, .{ .scan = totals, .files = &files }, at, t);
                     const expected = @max(paid[0], files[0].lifetime_cost) + @max(paid[1], files[1].lifetime_cost);
                     try std.testing.expectApproxEqAbs(expected, out.today_cost, epsilon);
                     try std.testing.expectApproxEqAbs(expected, out.block.?.cost, epsilon);
@@ -2651,7 +2694,7 @@ fn testDisplay(tree: TestTree, id: ?[]const u8, paid: f64, now: i64, day: i64, e
     const files = if (id != null) sessionFiles(io, a, path) else &.{};
     const output = scan.scanTranscripts(io, &env, a, now, day, end, files) orelse return error.TestUnexpectedResult;
     if (id) |s| record(io, a, tree.root, s, path, .{ .total = paid, .duration_ms = 1000 }, files, output.files, now);
-    return reconciledCost(io, a, tree.root, output, now, day) orelse error.TestUnexpectedResult;
+    return reconciledCost(io, a, tree.root, output, now, day);
 }
 
 fn expectWindows(out: types.ScanResult, today: f64, block: f64) !void {
@@ -3543,7 +3586,7 @@ test "an appended checkpoint starts a new paid period even when the counter grow
         const files = sessionFiles(io, a, transcript);
         const output = scan.scanTranscripts(io, &env, a, now, t - 1000, null, files).?;
         record(io, a, tree.root, "s", transcript, .{ .total = total, .duration_ms = 500 }, files, output.files, now);
-        try std.testing.expectEqual(expected, reconciledCost(io, a, tree.root, output, now, t - 1000).?.today_cost);
+        try std.testing.expectEqual(expected, reconciledCost(io, a, tree.root, output, now, t - 1000).today_cost);
         try std.testing.expectEqual(if (i < 2) t - 5000 else t + 150, readState(io, a, statePath(a, tree.root, "s").?).?.start_ms);
     }
 }
@@ -3675,7 +3718,7 @@ test "a fresh full scan of a same-size rewrite does not also charge the increase
         const at = now + @as(i64, @intCast(i)) * 600000;
         const output = scan.scanTranscripts(io, &env, a, at, day, null, files).?;
         record(io, a, tree.root, "s", transcript, .{ .total = total, .duration_ms = 1000 }, files, output.files, at);
-        const result = reconciledCost(io, a, tree.root, output, at, day).?;
+        const result = reconciledCost(io, a, tree.root, output, at, day);
         try std.testing.expectApproxEqAbs(total, result.today_cost, 1e-12);
     }
 }
@@ -3710,7 +3753,7 @@ test "a session cache hit after a standalone full scan uses its rewritten scoped
     for (0..2) |i| {
         const at = now + 600100 + @as(i64, @intCast(i));
         record(io, a, tree.root, "s", transcript, .{ .total = 2.021, .duration_ms = 600 }, files, &.{cached}, at);
-        try std.testing.expectApproxEqAbs(standalone.scan.today_cost, reconciledCost(io, a, tree.root, standalone, at, day).?.today_cost, 1e-12);
+        try std.testing.expectApproxEqAbs(standalone.scan.today_cost, reconciledCost(io, a, tree.root, standalone, at, day).today_cost, 1e-12);
     }
 }
 

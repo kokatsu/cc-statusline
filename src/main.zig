@@ -339,12 +339,14 @@ fn scanCosts(io: Io, env: *const std.process.Environ.Map, allocator: mem.Allocat
             if (!unchanged or day_start != display.day.start_ms) continue;
             const snapshot = scanned orelse return null;
             if (snapshot.window_end_ms) |end| if (end <= display.ms) continue;
-            if (update != null or session != null or !std.meta.eql(saved, window))
-                v.advance(io, window, update != null) catch return null;
+            const report_session = if (snapshot.complete) session else null;
+            const invalidate_cache = update != null or (!snapshot.complete and !v.cache_dirty);
+            if (invalidate_cache or report_session != null or !std.meta.eql(saved, window))
+                v.advance(io, window, invalidate_cache) catch return null;
             if (update) |cache| {
                 if (cache.publish()) v.cachePublished(io);
             }
-            if (session) |s| unlogged.recordReport(s.ledger, io, a, s.transcript_path, s.report, files, snapshot.files, received.toMilliseconds());
+            if (report_session) |s| unlogged.recordReport(s.ledger, io, a, s.transcript_path, s.report, files, snapshot.files, received.toMilliseconds());
         }
         const result = scanned orelse return null;
         return unlogged.reconciledCost(io, a, config_dir, result, display.ms, display.day.start_ms);

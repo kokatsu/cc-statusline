@@ -182,6 +182,7 @@ fn snapshotCostSince(rows: []const Snapshot, start_ms: i64) f64 {
 pub const ScanOutput = struct {
     scan: ScanResult,
     window_end_ms: ?i64 = null,
+    complete: bool = true,
     /// Every transcript the scan tracks, for per-file lookups such as a
     /// session's lifetime cost.
     files: []const CachedFileEntry,
@@ -264,7 +265,7 @@ fn logOpendirError(path: []const u8, err: anyerror) void {
     } else |_| {}
 }
 
-fn collectTranscriptFiles(allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64) ![]FileInfo {
+fn collectTranscriptFiles(allocator: std.mem.Allocator, projects_path: []const u8, now_ms: i64, complete: *bool) ![]FileInfo {
     var files: std.ArrayList(FileInfo) = .empty;
     const cutoff_ms = now_ms - scan_window_ms;
 
@@ -277,19 +278,22 @@ fn collectTranscriptFiles(allocator: std.mem.Allocator, projects_path: []const u
 
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var proj_it = projects_dir.iterate();
-    while (try proj_it.next(g_io)) |proj_entry| {
+    while (proj_it.next(g_io) catch blk: {
+        complete.* = false;
+        break :blk null;
+    }) |proj_entry| {
         if (proj_entry.kind != .directory) continue;
         const proj_path = mem.print(&path_buf, "{s}/{s}", .{ projects_path, proj_entry.name }) catch continue;
-        try scanDirRecursive(allocator, proj_path, &files, cutoff_ms);
+        try scanDirRecursive(allocator, proj_path, &files, cutoff_ms, complete);
     }
 
     return files.toOwnedSlice(allocator);
 }
 
-fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList(FileInfo), cutoff_ms: i64) error{ OutOfMemory, ScanFailed }!void {
+fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *std.ArrayList(FileInfo), cutoff_ms: i64, complete: *bool) error{OutOfMemory}!void {
     var dir = Io.Dir.openDirAbsolute(g_io, dir_path, .{ .iterate = true }) catch |err| {
         logOpendirError(dir_path, err);
-        if (err != error.FileNotFound) return error.ScanFailed;
+        if (err != error.FileNotFound) complete.* = false;
         return;
     };
     defer dir.close(g_io);
@@ -298,14 +302,17 @@ fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *
     // because the callee finishes before we touch the buffer again.
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var it = dir.iterate();
-    while (it.next(g_io) catch return error.ScanFailed) |entry| {
+    while (it.next(g_io) catch {
+        complete.* = false;
+        return;
+    }) |entry| {
         if (entry.kind == .directory) {
             const sub_path = mem.print(&path_buf, "{s}/{s}", .{ dir_path, entry.name }) catch continue;
-            try scanDirRecursive(allocator, sub_path, files, cutoff_ms);
+            try scanDirRecursive(allocator, sub_path, files, cutoff_ms, complete);
         } else if (entry.kind == .file and mem.endsWith(u8, entry.name, ".jsonl")) {
             const stat = dir.statFile(g_io, entry.name, .{}) catch |err| {
-                if (err == error.FileNotFound) continue;
-                return error.ScanFailed;
+                if (err != error.FileNotFound) complete.* = false;
+                continue;
             };
 
             if (!isRecentLog(stat, cutoff_ms)) continue;
@@ -1483,10 +1490,10 @@ pub fn prepareTranscripts(io: Io, env: *const std.process.Environ.Map, allocator
 
         if (plan.reuse_cache and cached.day_start_ms == day_start_ms) {
             const change = sessionFileChange(cached.files, fresh, projects_path, now_ms);
-            if (change == .unchanged and now_s - cached.write_time_s <= cache_ttl_s) {
-                return .{ .scan = cached.scanAt(now_ms), .files = cached.files, .window_end_ms = reset_ms };
-            }
-            if (change != .new_file and now_s - cached.last_full_scan_s <= file_list_ttl_s and cached.files.len > 0) {
+            const reuse_totals = change == .unchanged and now_s - cached.write_time_s <= cache_ttl_s;
+            const reuse_file_list = change != .new_file and now_s - cached.last_full_scan_s <= file_list_ttl_s and cached.files.len > 0;
+            if ((reuse_totals or reuse_file_list) and cachedPathsReadable(allocator, projects_path, cached.files)) {
+                if (reuse_totals) return .{ .scan = cached.scanAt(now_ms), .files = cached.files, .window_end_ms = reset_ms };
                 if (prepareDiff(allocator, cached, now_ms, now_s, day_start_ms, target)) |result| {
                     return result;
                 }
@@ -1495,6 +1502,24 @@ pub fn prepareTranscripts(io: Io, env: *const std.process.Environ.Map, allocator
     }
 
     return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, reset_ms, target, null) catch null;
+}
+
+fn cachedPathsReadable(allocator: mem.Allocator, projects_path: []const u8, files: []const CachedFileEntry) bool {
+    var checked_dirs: std.StringHashMapUnmanaged(void) = .empty;
+    defer checked_dirs.deinit(allocator);
+    for (files) |file| {
+        Io.Dir.cwd().access(g_io, file.path, .{ .read = true }) catch return false;
+        var parent = Io.Dir.path.dirname(file.path) orelse return false;
+        // Search permission can allow opening a known file even when a full scan cannot list its directory.
+        while (true) {
+            const checked = checked_dirs.getOrPut(allocator, parent) catch return false;
+            if (checked.found_existing) break;
+            Io.Dir.cwd().access(g_io, parent, .{ .read = true }) catch return false;
+            if (mem.eql(u8, parent, projects_path)) break;
+            parent = Io.Dir.path.dirname(parent) orelse return false;
+        }
+    }
+    return true;
 }
 
 const SessionFileChange = enum { unchanged, resized, new_file };
@@ -1670,7 +1695,8 @@ fn fullScan(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, no
 fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, target: CacheTarget, timings: ?*PhaseTimings) !ScanOutput {
     var timer = PhaseTimer{ .timings = timings };
     if (timings != null) timer.start = Io.Clock.awake.now(g_io);
-    const infos = try collectTranscriptFiles(allocator, projects_path, now_ms);
+    var complete = true;
+    const infos = try collectTranscriptFiles(allocator, projects_path, now_ms, &complete);
     timer.lap(.collect);
     var files: std.ArrayList(CachedFileEntry) = .empty;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1680,15 +1706,21 @@ fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64,
         _ = arena.reset(.retain_capacity);
         const tmp = arena.allocator();
         var f = Io.Dir.openFileAbsolute(g_io, fi.path, .{}) catch |err| {
-            if (err == error.FileNotFound) continue;
-            return err;
+            if (err != error.FileNotFound) complete = false;
+            continue;
         };
         defer f.close(g_io);
         var buf: [jsonl_buf_size]u8 = undefined;
         var reader = f.readerStreaming(g_io, jsonlReadBuf(tmp, fi.size, &buf));
         timer.lap(.open);
         var index = FileIndex{ .session_id = Io.Dir.path.stem(fi.path) };
-        const parsed = try parseJsonlReader(tmp, &reader.interface, &index);
+        const parsed = parseJsonlReader(tmp, &reader.interface, &index) catch |err| switch (err) {
+            error.ReadFailed => {
+                complete = false;
+                continue;
+            },
+            else => return err,
+        };
         timer.lap(.read_parse);
 
         const rows = try allocator.dupe(Snapshot, index.rows.items);
@@ -1704,9 +1736,9 @@ fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64,
         timer.lap(.copy);
     }
     const result = try aggregate(allocator, files.items, now_ms, day_start_ms, resets_at_ms, &timer);
-    target.store(.{ .scan = result, .files = files.items, .write_time_s = now_s, .last_full_scan_s = now_s, .day_start_ms = day_start_ms, .window_end_ms = resets_at_ms });
+    if (complete) target.store(.{ .scan = result, .files = files.items, .write_time_s = now_s, .last_full_scan_s = now_s, .day_start_ms = day_start_ms, .window_end_ms = resets_at_ms });
     timer.lap(.write_cache);
-    return .{ .scan = result, .files = files.items, .window_end_ms = resets_at_ms };
+    return .{ .scan = result, .files = files.items, .window_end_ms = resets_at_ms, .complete = complete };
 }
 
 // ============================================================
@@ -2836,6 +2868,65 @@ test "fullScan today cost counts entries from the day start on and prices unknow
     const p = pricing.findPricing("claude-sonnet-4-5-20250929").?;
     const one = pricing.calculateEntryCost(p, .{ .input_tokens = 1000, .output_tokens = 500 });
     try std.testing.expectApproxEqAbs(2 * one, result.today_cost, 1e-10);
+}
+
+test "cost display keeps readable transcripts without caching an incomplete scan" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for ([_]?i64{ null, 1, cache_ttl_s + 1 }) |cache_age_s| {
+        try expectPartialScanWhenUnreadable(cache_age_s, false);
+        try expectPartialScanWhenUnreadable(cache_age_s, true);
+    }
+}
+
+fn expectPartialScanWhenUnreadable(cache_age_s: ?i64, hide_directory: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(a);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/proj");
+    try tree.tmp.dir.createDirPath(io, "projects/proj/hidden/nested");
+    const usage =
+        \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":1000,"output_tokens":500}}}
+        \\
+    ;
+    try createTmpFile(try tree.path("projects/proj/visible.jsonl"), usage);
+    const hidden_log = "projects/proj/hidden/nested/log.jsonl";
+    try createTmpFile(try tree.path(hidden_log), usage);
+
+    const day = time.daysFromCivil(2025, 6, 15) * 86400 * 1000;
+    const now = day + 12 * 3600 * 1000;
+    var env: std.process.Environ.Map = .init(a);
+    try env.put("CLAUDE_CONFIG_DIR", tree.root);
+    const cached_bytes = if (cache_age_s) |age| blk: {
+        const baseline = scanTranscripts(io, &env, a, now - age * 1000, day, null, &.{}) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 2), baseline.files.len);
+        break :blk try tree.tmp.dir.readFileAlloc(io, cache_name, a, .limited(cache_max_bytes));
+    } else null;
+
+    const denied_path = if (hide_directory) "projects/proj/hidden" else hidden_log;
+    const hidden = try tree.tmp.dir.openFile(io, denied_path, .{});
+    defer hidden.close(io);
+    const permissions = (try hidden.stat(io)).permissions;
+    try hidden.setPermissions(io, .fromMode(if (hide_directory) 0o111 else 0));
+    defer hidden.setPermissions(io, permissions) catch {};
+    if (tree.tmp.dir.access(io, denied_path, .{ .read = true })) {
+        return error.SkipZigTest;
+    } else |err| try std.testing.expectEqual(error.AccessDenied, err);
+
+    const result = scanTranscripts(io, &env, a, now, day, null, &.{}) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!result.complete);
+    const p = pricing.findPricing("claude-sonnet-4-5-20250929").?;
+    const cost = pricing.calculateEntryCost(p, .{ .input_tokens = 1000, .output_tokens = 500 });
+    try std.testing.expectApproxEqAbs(cost, result.scan.today_cost, 1e-12);
+    try std.testing.expectApproxEqAbs(cost, result.scan.block.?.cost, 1e-12);
+    if (cached_bytes) |before| {
+        const after = try tree.tmp.dir.readFileAlloc(io, cache_name, a, .limited(cache_max_bytes));
+        try std.testing.expectEqualSlices(u8, before, after);
+    } else {
+        try std.testing.expectError(error.FileNotFound, tree.tmp.dir.access(io, cache_name, .{}));
+    }
 }
 
 test "fullScan lifetime_cost spans past days and dedups within the file only" {
