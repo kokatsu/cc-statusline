@@ -92,7 +92,6 @@ fn parseStdin(allocator: std.mem.Allocator, data: []const u8) StdinInfo {
         info.session_start_hook = mem.eql(u8, getStr(event) orelse "", "SessionStart");
     if (getObjField(root, "context_window")) |ctx| {
         if (ctx.get("used_percentage")) |pct| info.context_pct = getF64(pct);
-        if (ctx.get("context_window_size")) |sz| info.context_window_size = getI64(sz);
         if (getObjField(ctx, "current_usage")) |usage| {
             // Saturating: three i64 token counts can overflow a plain sum, and
             // clamping costs no branch.
@@ -631,16 +630,6 @@ test "parseStdin no session_name" {
     defer arena.deinit();
     const info = parseStdin(arena.allocator(), "{\"session_id\":\"abc-123\"}");
     try std.testing.expectEqual(@as(?[]const u8, null), info.session_name);
-}
-
-test "parseStdin context_window_size" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const input =
-        \\{"context_window":{"used_percentage":8.0,"context_window_size":200000}}
-    ;
-    const info = parseStdin(arena.allocator(), input);
-    try std.testing.expectEqual(@as(?i64, 200000), info.context_window_size);
 }
 
 test "parseStdin context_tokens falls back to total_input_tokens" {

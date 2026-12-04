@@ -70,7 +70,6 @@ pub const StdinInfo = struct {
     model_name: ?[]const u8 = null,
     context_pct: ?f64 = null,
     context_tokens: ?i64 = null,
-    context_window_size: ?i64 = null,
     session_id: ?[]const u8 = null,
     session_name: ?[]const u8 = null,
     transcript_path: ?[]const u8 = null,

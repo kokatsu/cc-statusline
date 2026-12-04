@@ -6,7 +6,7 @@ A fast statusline for [Claude Code](https://docs.anthropic.com/en/docs/claude-co
 
 ## Features
 
-- **Model & Context** — Current model name, reasoning effort level (⚡, tinted per level like Claude Code's `/effort` slider — theme-aware, with a rainbow gradient for `max`), git branch, context window usage with color-coded progress bar (green → yellow → red) and token counts (`126k/200k`)
+- **Model & Context** — Current model name, reasoning effort level (⚡, tinted per level like Claude Code's `/effort` slider — theme-aware, with a rainbow gradient for `max`), git branch, context window usage with color-coded progress bar (green → yellow → red) and token count (`126k`). Since Claude Code 2.1.336 the percentage counts against the auto-compact window, like `/context` (the full window when auto-compact is off)
 - **Session Name** — Shows custom session name (📛) set via `--name` or `/rename` (opt-in via `CC_STATUSLINE_SHOW_SESSION=1`)
 - **Subagent Indicator** — Shows current subagent name (🧩) when running inside a Claude Code subagent
 - **200K+ Tier Alert** — 🚨 marker when the conversation has exceeded the 200K-token pricing tier
@@ -34,7 +34,7 @@ The binary is output to `zig-out/bin/cc-statusline`.
 cc-statusline reads Claude Code's statusline JSON from stdin and outputs ANSI-colored status (2-4 lines depending on available data):
 
 ```text
-🤖 Fable ⚡xhigh | 📛 my-session | 🌿 main | 🧠 ██████▓░░░ 63% 126k/200k
+🤖 Fable ⚡xhigh | 📛 my-session | 🌿 main | 🧠 ██████▓░░░ 63% 126k
 💰 $26.79 today | 📊 $5.27 block 🔥 $11.33 /h
 💾 warm 41m | 🎯 █████████▓ 91% | 💸 $0.45
 🕔 5h ████▓░░░░░ 42% 1h 30m 05/08 01:00 | 📅 7d ░░░░░░░░░░ 4% 4d 11h 05/12 08:00

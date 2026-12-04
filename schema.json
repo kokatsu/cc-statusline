@@ -13,7 +13,7 @@
     "added_dirs": [],
     "git_worktree": "prompt-cache"
   },
-  "version": "2.1.251",
+  "version": "2.1.336",
   "output_style": {
     "name": "default"
   },
@@ -25,19 +25,19 @@
     "total_lines_removed": 5
   },
   "context_window": {
-    "total_input_tokens": 461800,
-    "total_output_tokens": 3400,
+    "total_input_tokens": 73711,
+    "total_output_tokens": 2132,
     "context_window_size": 1000000,
-    "used_percentage": 46.18,
-    "remaining_percentage": 53.82,
+    "used_percentage": 18,
+    "remaining_percentage": 82,
     "current_usage": {
-      "input_tokens": 12800,
-      "output_tokens": 3400,
-      "cache_creation_input_tokens": 61000,
-      "cache_read_input_tokens": 388000
+      "input_tokens": 2,
+      "output_tokens": 2132,
+      "cache_creation_input_tokens": 1057,
+      "cache_read_input_tokens": 72652
     }
   },
-  "exceeds_200k_tokens": true,
+  "exceeds_200k_tokens": false,
   "prompt_cache": {
     "warm": true,
     "caching_observed": true,

@@ -861,16 +861,8 @@ fn writeLine1(w: *Writer, theme: Theme, stdin_info: StdinInfo, git_branch: ?[]co
         }
         if (plan.show_tokens) {
             if (stdin_info.context_tokens) |tokens| {
-                if (stdin_info.context_window_size) |size| {
-                    var used_buf: [16]u8 = undefined;
-                    var size_buf: [16]u8 = undefined;
-                    try w.print(" {s}{s}/{s}{s}", .{
-                        theme.dim,
-                        formatTokens(&used_buf, tokens),
-                        formatTokens(&size_buf, size),
-                        theme.reset,
-                    });
-                }
+                var used_buf: [16]u8 = undefined;
+                try w.print(" {s}{s}{s}", .{ theme.dim, formatTokens(&used_buf, tokens), theme.reset });
             }
         }
     } else {
@@ -1494,42 +1486,22 @@ test "printOutput line1 token counts next to percentage" {
     const info = StdinInfo{
         .context_pct = 8.0,
         .context_tokens = 15500,
-        .context_window_size = 200000,
     };
     try printOutput(&aw.writer, theme_default, info, null, 0, 0, null);
     const out = aw.writer.buffered();
     try std.testing.expect(contains(out, "8%"));
-    try std.testing.expect(contains(out, "15k/200k"));
-}
-
-test "printOutput line1 token counts with 1M window" {
-    var aw: Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    const info = StdinInfo{
-        .context_pct = 13.0,
-        .context_tokens = 126456,
-        .context_window_size = 1_000_000,
-    };
-    try printOutput(&aw.writer, theme_default, info, null, 0, 0, null);
-    try std.testing.expect(contains(aw.writer.buffered(), "126k/1M"));
-}
-
-test "printOutput line1 no token counts without context_window_size" {
-    var aw: Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    const info = StdinInfo{ .context_pct = 8.0, .context_tokens = 15500 };
-    try printOutput(&aw.writer, theme_default, info, null, 0, 0, null);
-    try std.testing.expect(!contains(aw.writer.buffered(), "15k"));
+    try std.testing.expect(contains(out, "15k"));
+    try std.testing.expect(!contains(out, "15k/"));
 }
 
 test "printOutput line1 no token counts when context_pct null" {
     var aw: Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
-    const info = StdinInfo{ .context_tokens = 15500, .context_window_size = 200000 };
+    const info = StdinInfo{ .context_tokens = 15500 };
     try printOutput(&aw.writer, theme_default, info, null, 0, 0, null);
     const out = aw.writer.buffered();
     try std.testing.expect(contains(out, "N/A"));
-    try std.testing.expect(!contains(out, "200k"));
+    try std.testing.expect(!contains(out, "15k"));
 }
 
 test "printOutput line1 exceeds_200k_tokens shows alarm emoji" {
@@ -2363,10 +2335,9 @@ test "printOutput keeps token counts at tight COLUMNS when names are short" {
         .session_name = "abc",
         .context_pct = 63.0,
         .context_tokens = 126_456,
-        .context_window_size = 200_000,
     };
     try printOutput(&aw.writer, theme, info, null, 0, 0, "main");
-    try std.testing.expect(contains(aw.writer.buffered(), "126k/200k"));
+    try std.testing.expect(contains(aw.writer.buffered(), "126k"));
 }
 
 test "printOutput drops token counts before names at tight COLUMNS" {
@@ -2525,7 +2496,6 @@ fn worstCaseLine1Info(model: []const u8, agent: ?[]const u8) StdinInfo {
         .session_name = "session-name-that-is-really-long",
         .context_pct = 100.0,
         .context_tokens = 200_000,
-        .context_window_size = 200_000,
         .exceeds_200k_tokens = true,
     };
 }
@@ -2703,14 +2673,13 @@ test "line 1 keeps ZWJ session name and tokens at tight COLUMNS" {
         .session_name = "👩‍💻👩‍💻",
         .context_pct = 63.0,
         .context_tokens = 126_456,
-        .context_window_size = 200_000,
     };
     try printOutput(&aw.writer, theme, info, null, 0, 0, null);
     var it = mem.splitScalar(u8, aw.writer.buffered(), '\n');
     const line = it.next() orelse "";
     try std.testing.expect(contains(line, "👩‍💻👩‍💻")); // full session name kept
     try std.testing.expect(!contains(line, "\xe2\x80\xa6")); // no … truncation
-    try std.testing.expect(contains(line, "126k/200k")); // tokens kept
+    try std.testing.expect(contains(line, "126k")); // tokens kept
     try std.testing.expect(displayWidth(line) <= 54);
 }
 
