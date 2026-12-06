@@ -34,7 +34,7 @@ The binary is output to `zig-out/bin/cc-statusline`.
 cc-statusline reads Claude Code's statusline JSON from stdin and outputs ANSI-colored status (2-4 lines depending on available data):
 
 ```text
-🤖 Fable ⚡xhigh | 📛 my-session | 🌿 main | 🧠 ██████▓░░░ 63% 126k
+🤖 Fable ⚡️ xhigh | 📛 my-session | 🌿 main | 🧠 ██████▓░░░ 63% 126k
 💰 $26.79 today | 📊 $5.27 block 🔥 $11.33 /h
 💾 warm 41m | 🎯 █████████▓ 91% | 💸 $0.45
 🕔 5h ████▓░░░░░ 42% 1h 30m 05/08 01:00 | 📅 7d ░░░░░░░░░░ 4% 4d 11h 05/12 08:00
