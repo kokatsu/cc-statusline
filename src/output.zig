@@ -814,12 +814,13 @@ fn writeLine1(w: *Writer, theme: Theme, stdin_info: StdinInfo, git_branch: ?[]co
     // Reasoning effort level
     if (plan.show_effort) {
         if (stdin_info.effort_level) |level| {
-            // ⚡ U+26A1
+            // ⚡ U+26A1 + VS16: Japanese Nerd Fonts carry a monochrome U+26A1 that wins over
+            // the color emoji font unless emoji presentation is requested.
             if (mem.eql(u8, level, "max")) {
                 const c = theme.effort_max;
-                try w.print(" {s}\xe2\x9a\xa1{s}m{s}a{s}x{s}", .{ c[0], c[1], c[2], c[3], theme.reset });
+                try w.print(" {s}\xe2\x9a\xa1\xef\xb8\x8f{s}m{s}a{s}x{s}", .{ c[0], c[1], c[2], c[3], theme.reset });
             } else {
-                try w.print(" {s}\xe2\x9a\xa1{s}{s}", .{ effortColor(theme, level), level, theme.reset });
+                try w.print(" {s}\xe2\x9a\xa1\xef\xb8\x8f{s}{s}", .{ effortColor(theme, level), level, theme.reset });
             }
         }
     }
@@ -1366,7 +1367,7 @@ test "printOutput line1 effort level colored per level" {
             try printOutput(&aw.writer, theme, info, null, 0, 0, null);
             var expected_buf: [64]u8 = undefined;
             // ⚡ U+26A1
-            const expected = try mem.print(&expected_buf, "{s}\xe2\x9a\xa1{s}", .{ case.color, case.level });
+            const expected = try mem.print(&expected_buf, "{s}\xe2\x9a\xa1\xef\xb8\x8f{s}", .{ case.color, case.level });
             try std.testing.expect(contains(aw.writer.buffered(), expected));
         }
     }
@@ -1378,7 +1379,7 @@ test "printOutput line1 effort max rainbow per glyph" {
     const info = StdinInfo{ .model_name = "Fable", .effort_level = "max" };
     try printOutput(&aw.writer, theme_default, info, null, 0, 0, null);
     const c = theme_default.effort_max;
-    const expected = c[0] ++ "\xe2\x9a\xa1" ++ c[1] ++ "m" ++ c[2] ++ "a" ++ c[3] ++ "x"; // ⚡max
+    const expected = c[0] ++ "\xe2\x9a\xa1\xef\xb8\x8f" ++ c[1] ++ "m" ++ c[2] ++ "a" ++ c[3] ++ "x"; // ⚡max
     try std.testing.expect(contains(aw.writer.buffered(), expected));
 }
 
@@ -1388,7 +1389,7 @@ test "printOutput line1 unknown effort level falls back to dim" {
     const theme = theme_catppuccin_mocha;
     const info = StdinInfo{ .model_name = "Fable", .effort_level = "turbo" };
     try printOutput(&aw.writer, theme, info, null, 0, 0, null);
-    try std.testing.expect(contains(aw.writer.buffered(), theme.dim ++ "\xe2\x9a\xa1turbo")); // ⚡
+    try std.testing.expect(contains(aw.writer.buffered(), theme.dim ++ "\xe2\x9a\xa1\xef\xb8\x8fturbo")); // ⚡
 }
 
 test "printOutput line1 no effort omits lightning emoji" {
