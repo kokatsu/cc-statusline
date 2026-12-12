@@ -179,6 +179,44 @@ pub const theme_catppuccin_macchiato = Theme{
     },
 };
 
+pub const theme_tokyonight_night = Theme{
+    .model = "\x1b[38;2;122;162;247m", // Blue (#7aa2f7)
+    .agent = "\x1b[38;2;187;154;247m", // Magenta (#bb9af7)
+    .green = "\x1b[38;2;158;206;106m", // Green (#9ece6a)
+    .yellow = "\x1b[38;2;224;175;104m", // Yellow (#e0af68)
+    .red = "\x1b[38;2;247;118;142m", // Red (#f7768e)
+    .dim = "\x1b[38;2;86;95;137m", // Comment (#565f89)
+    .effort_low = "\x1b[38;2;224;175;104m", // Yellow (#e0af68)
+    .effort_medium = "\x1b[38;2;158;206;106m", // Green (#9ece6a)
+    .effort_high = "\x1b[38;2;157;124;216m", // Purple (#9d7cd8)
+    .effort_xhigh = "\x1b[38;2;187;154;247m", // Magenta (#bb9af7)
+    .effort_max = .{
+        "\x1b[38;2;247;118;142m", // Red (#f7768e)
+        "\x1b[38;2;224;175;104m", // Yellow (#e0af68)
+        "\x1b[38;2;158;206;106m", // Green (#9ece6a)
+        "\x1b[38;2;122;162;247m", // Blue (#7aa2f7)
+    },
+};
+
+pub const theme_tokyonight_day = Theme{
+    .model = "\x1b[38;2;46;125;233m", // Blue (#2e7de9)
+    .agent = "\x1b[38;2;152;84;241m", // Magenta (#9854f1)
+    .green = "\x1b[38;2;88;117;57m", // Green (#587539)
+    .yellow = "\x1b[38;2;140;108;62m", // Yellow (#8c6c3e)
+    .red = "\x1b[38;2;245;42;101m", // Red (#f52a65)
+    .dim = "\x1b[38;2;132;140;181m", // Comment (#848cb5)
+    .effort_low = "\x1b[38;2;140;108;62m", // Yellow (#8c6c3e)
+    .effort_medium = "\x1b[38;2;88;117;57m", // Green (#587539)
+    .effort_high = "\x1b[38;2;120;71;189m", // Purple (#7847bd)
+    .effort_xhigh = "\x1b[38;2;152;84;241m", // Magenta (#9854f1)
+    .effort_max = .{
+        "\x1b[38;2;245;42;101m", // Red (#f52a65)
+        "\x1b[38;2;140;108;62m", // Yellow (#8c6c3e)
+        "\x1b[38;2;88;117;57m", // Green (#587539)
+        "\x1b[38;2;46;125;233m", // Blue (#2e7de9)
+    },
+};
+
 pub const ThemeOverrides = struct {
     model: ?[]const u8 = null,
     agent: ?[]const u8 = null,
@@ -198,6 +236,9 @@ pub fn buildTheme(theme_name: ?[]const u8, overrides: ThemeOverrides) Theme {
         if (mem.eql(u8, name, "catppuccin-latte")) break :blk theme_catppuccin_latte;
         if (mem.eql(u8, name, "catppuccin-frappe")) break :blk theme_catppuccin_frappe;
         if (mem.eql(u8, name, "catppuccin-macchiato")) break :blk theme_catppuccin_macchiato;
+        // Storm differs from Night only in its backgrounds.
+        if (mem.eql(u8, name, "tokyonight-night") or mem.eql(u8, name, "tokyonight-storm")) break :blk theme_tokyonight_night;
+        if (mem.eql(u8, name, "tokyonight-day")) break :blk theme_tokyonight_day;
         break :blk theme_default;
     } else theme_default;
 
@@ -2109,6 +2150,19 @@ test "buildTheme catppuccin-mocha" {
     const theme = buildTheme("catppuccin-mocha", .{});
     try std.testing.expectEqualStrings(theme_catppuccin_mocha.model, theme.model);
     try std.testing.expectEqualStrings(theme_catppuccin_mocha.red, theme.red);
+}
+
+test "buildTheme tokyonight styles" {
+    const cases = [_]struct { name: []const u8, theme: Theme }{
+        .{ .name = "tokyonight-night", .theme = theme_tokyonight_night },
+        .{ .name = "tokyonight-storm", .theme = theme_tokyonight_night },
+        .{ .name = "tokyonight-day", .theme = theme_tokyonight_day },
+    };
+    for (cases) |case| {
+        const theme = buildTheme(case.name, .{});
+        try std.testing.expectEqualStrings(case.theme.model, theme.model);
+        try std.testing.expectEqualStrings(case.theme.effort_high, theme.effort_high);
+    }
 }
 
 test "buildTheme unknown falls back to default" {

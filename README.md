@@ -15,7 +15,7 @@ A fast statusline for [Claude Code](https://docs.anthropic.com/en/docs/claude-co
 - **Prompt Cache** — Warm/cold state with a TTL-relative countdown (💾), cache hit ratio (🎯), and the dollar cost of re-caching if the prefix goes cold (💸), priced from the model's cache-write rate (opt-in via `CC_STATUSLINE_SHOW_CACHE=1`)
 - **Smart Caching** — Two-tier binary cache at `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-cache.bin` (30s result TTL, 5m file list TTL) with incremental diff parsing for near-zero overhead
 - **Pricing** — Supports Fable 5.2/5.1/5, Mythos 5.2/5.1/5, Opus 5.5/5/4.8/4.7/4.6/4.5/4.1/4/3, Sonnet 5.5/5/4.6/4.5/4/3.7/3.5, Haiku 5.5/4.5/3.5 (including per-model long-prompt tiered pricing and fast mode rates)
-- **Theming** — Built-in Catppuccin themes (Latte, Frappé, Macchiato, Mocha), fully customizable via environment variables
+- **Theming** — Built-in Catppuccin (Latte, Frappé, Macchiato, Mocha) and Tokyo Night (Night, Storm, Day) themes, fully customizable via environment variables
 
 ## Requirements
 
@@ -78,8 +78,8 @@ the full transcript as its baseline. Logged requests always count toward the day
 ### Theme
 
 Set `CC_STATUSLINE_THEME` to one of the built-in themes: `catppuccin-latte`, `catppuccin-frappe`,
-`catppuccin-macchiato`, or `catppuccin-mocha`. Any other value, or none, uses the terminal's
-default ANSI colors.
+`catppuccin-macchiato`, `catppuccin-mocha`, `tokyonight-night`, `tokyonight-storm`, or
+`tokyonight-day`. Any other value, or none, uses the terminal's default ANSI colors.
 
 ```sh
 export CC_STATUSLINE_THEME=catppuccin-mocha
@@ -265,5 +265,7 @@ When `bench/baseline.json` exists, each row is annotated with its delta vs. the 
   [ccusage](https://github.com/ryoppippi/ccusage) by @ryoppippi (MIT).
 - The `catppuccin-*` themes use color values from the
   [Catppuccin](https://github.com/catppuccin/catppuccin) palette (MIT).
+- The `tokyonight-*` themes use color values from
+  [Tokyo Night](https://github.com/folke/tokyonight.nvim) (Apache-2.0).
 
 See [LICENSE](./LICENSE) for full third-party copyright notices.
