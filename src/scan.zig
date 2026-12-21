@@ -26,7 +26,7 @@ const scan_window_ms: i64 = 25 * 60 * 60 * 1000; // 25h: 24h + 1h margin for tim
 const cache_magic = [4]u8{ 'C', 'C', 'S', 'L' };
 // Bump on a rate or prefix-matching change too, not only a layout change: the
 // cache holds computed costs, which would otherwise keep the old rates.
-const cache_ver: u32 = 15;
+const cache_ver: u32 = 16;
 const file_list_ttl_s: i64 = 300;
 // Larger indexes fall back to caching file summaries.
 const cache_max_bytes: usize = 16 * 1024 * 1024;
