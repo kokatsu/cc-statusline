@@ -26,11 +26,11 @@ const scan_window_ms: i64 = 25 * 60 * 60 * 1000; // 25h: 24h + 1h margin for tim
 const cache_magic = [4]u8{ 'C', 'C', 'S', 'L' };
 // Bump on a rate or prefix-matching change too, not only a layout change: the
 // cache holds computed costs, which would otherwise keep the old rates.
-const cache_ver: u32 = 16;
+const cache_ver: u32 = 17;
 const file_list_ttl_s: i64 = 300;
 // Larger indexes fall back to caching file summaries.
 const cache_max_bytes: usize = 16 * 1024 * 1024;
-const cache_file_summary_size = 32 + 24 + 4; // sizes, price, index hash, checkpoint, row count
+const cache_file_summary_size = 40 + 24 + 4; // sizes, change time, price, index hash, checkpoint, row count
 // Reader buffer for JSONL streaming; must hold one full line.
 const jsonl_buf_size: usize = 64 * 1024;
 // Cap on the one-shot JSONL read buffer. Beyond this, `jsonlReadBuf` falls
@@ -102,6 +102,11 @@ pub const CostCheckpoint = struct {
 pub const CachedFileEntry = struct {
     path: []const u8,
     file_size: i64,
+    /// Inode change time at the last complete read; unlike the modification
+    /// time, no tool can set it back. Zero makes the next full scan read the
+    /// file again: a diff has since read only its tail, or it changed in the
+    /// second that scan began, when a later write could leave the same time.
+    ctime_ns: i64 = 0,
     /// Cost of every entry in the file, deduplicated within the file only.
     /// A cross-file dedup would make the value depend on which other files
     /// the scan saw first, so a session's transcript cost would move without
@@ -253,6 +258,7 @@ pub fn getConfigDir(allocator: std.mem.Allocator, env: *const std.process.Enviro
 pub const FileInfo = struct {
     path: []const u8,
     size: i64,
+    ctime_ns: i64 = 0,
 };
 
 fn logOpendirError(path: []const u8, err: anyerror) void {
@@ -318,7 +324,7 @@ fn scanDirRecursive(allocator: std.mem.Allocator, dir_path: []const u8, files: *
             if (!isRecentLog(stat, cutoff_ms)) continue;
 
             const abs_path = try allocator.print("{s}/{s}", .{ dir_path, entry.name });
-            try files.append(allocator, .{ .path = abs_path, .size = @intCast(stat.size) });
+            try files.append(allocator, .{ .path = abs_path, .size = @intCast(stat.size), .ctime_ns = @intCast(stat.ctime.nanoseconds) });
         }
     }
 }
@@ -1079,6 +1085,7 @@ fn parseCacheBytes(allocator: std.mem.Allocator, content: []const u8) ?CacheResu
         pos += path_len;
         if (pos + cache_file_summary_size > content.len) return null;
         const file_size = readVal(i64, content, &pos);
+        const ctime_ns = readVal(i64, content, &pos);
         const lifetime_cost = readVal(f64, content, &pos);
         const parsed_size = readVal(i64, content, &pos);
         const index_hash = readVal(u64, content, &pos);
@@ -1102,6 +1109,7 @@ fn parseCacheBytes(allocator: std.mem.Allocator, content: []const u8) ?CacheResu
         file.* = .{
             .path = path,
             .file_size = file_size,
+            .ctime_ns = ctime_ns,
             .lifetime_cost = lifetime_cost,
             .parsed_size = parsed_size,
             .index_hash = index_hash,
@@ -1164,6 +1172,7 @@ fn serializeCacheBytes(w: anytype, result: ScanResult, files: []const CachedFile
         try w.writeAll(&len_buf);
         try w.writeAll(entry.path);
         try writeVal(w, entry.file_size);
+        try writeVal(w, entry.ctime_ns);
         try writeVal(w, entry.lifetime_cost);
         try writeVal(w, entry.parsed_size);
         try writeVal(w, entry.index_hash);
@@ -1501,7 +1510,8 @@ pub fn prepareTranscripts(io: Io, env: *const std.process.Environ.Map, allocator
         }
     }
 
-    return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, reset_ms, target, null) catch null;
+    const known: []const CachedFileEntry = if (reusable) |cached| cached.files else &.{};
+    return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, reset_ms, target, null, known) catch null;
 }
 
 fn cachedPathsReadable(allocator: mem.Allocator, projects_path: []const u8, files: []const CachedFileEntry) bool {
@@ -1617,6 +1627,7 @@ fn refreshFileIndex(allocator: mem.Allocator, file: *CachedFileEntry, size: i64)
     if (offset > 0) index.checkpoint = file.checkpoint;
     file.parsed_size = offset + try parseJsonlReader(allocator, &reader.interface, &index);
     file.file_size = size;
+    file.ctime_ns = 0;
     file.snapshots = index.rows.items;
     file.index_hash = index.fingerprint();
     file.checkpoint = index.checkpoint;
@@ -1689,10 +1700,19 @@ const PhaseTimer = struct {
 };
 
 fn fullScan(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, cp: []const u8, timings: ?*PhaseTimings) !ScanOutput {
-    return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, resets_at_ms, .{ .path = cp }, timings);
+    return prepareFull(allocator, projects_path, now_ms, now_s, day_start_ms, resets_at_ms, .{ .path = cp }, timings, &.{});
 }
 
-fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, target: CacheTarget, timings: ?*PhaseTimings) !ScanOutput {
+/// The cached index of a file untouched since it was last read in full.
+fn reuseIndex(known: []const CachedFileEntry, fi: FileInfo) ?CachedFileEntry {
+    const file = findCachedFile(known, fi.path) orelse return null;
+    if (file.snapshots == null or file.ctime_ns == 0) return null;
+    if (fi.size != file.file_size or fi.ctime_ns != file.ctime_ns) return null;
+    Io.Dir.cwd().access(g_io, fi.path, .{ .read = true }) catch return null;
+    return file;
+}
+
+fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64, now_s: i64, day_start_ms: i64, resets_at_ms: ?i64, target: CacheTarget, timings: ?*PhaseTimings, known: []const CachedFileEntry) !ScanOutput {
     var timer = PhaseTimer{ .timings = timings };
     if (timings != null) timer.start = Io.Clock.awake.now(g_io);
     var complete = true;
@@ -1703,6 +1723,10 @@ fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64,
     defer arena.deinit();
 
     for (infos) |fi| {
+        if (reuseIndex(known, fi)) |file| {
+            try files.append(allocator, file);
+            continue;
+        }
         _ = arena.reset(.retain_capacity);
         const tmp = arena.allocator();
         var f = Io.Dir.openFileAbsolute(g_io, fi.path, .{}) catch |err| {
@@ -1727,6 +1751,7 @@ fn prepareFull(allocator: mem.Allocator, projects_path: []const u8, now_ms: i64,
         try files.append(allocator, .{
             .path = fi.path,
             .file_size = fi.size,
+            .ctime_ns = if (fi.ctime_ns < now_s * std.time.ns_per_s) fi.ctime_ns else 0,
             .parsed_size = parsed,
             .lifetime_cost = index.lifetimeCost(),
             .index_hash = index.fingerprint(),
@@ -3267,6 +3292,130 @@ test "scanTranscripts rescans within the TTL when a fresh file grew" {
     const rescanned = scanTranscripts(std.testing.io, &env, alloc, now_ms, day_start_ms, null, &fresh) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectApproxEqAbs(2 * one, rescanned.scan.today_cost, 1e-12);
+}
+
+const reuse_row =
+    \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":100000}}}
+++ "\n";
+const repriced_row =
+    \\{"timestamp":"2025-06-15T10:00:00Z","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":120000}}}
+++ "\n";
+
+/// A full scan that counts every day's rows and may reuse `known`.
+fn scanKnown(alloc: mem.Allocator, tree: TestTree, now_ms: i64, known: []const CachedFileEntry) !ScanOutput {
+    return prepareFull(alloc, try tree.path("projects"), now_ms, @divFloor(now_ms, 1000), 0, null, .{ .path = try tree.path(cache_name) }, null, known);
+}
+
+test "a full scan rereads a same-size rewrite that kept its modification time" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    const path = try tree.path("projects/p/s.jsonl");
+
+    try createTmpFile(path, reuse_row);
+    const written = try Io.Dir.cwd().statFile(io, path, .{});
+    const now = written.ctime.toMilliseconds() + 1000;
+    const first = try scanKnown(alloc, tree, now, &.{});
+    try std.testing.expectApproxEqAbs(0.30, first.scan.today_cost, 1e-12);
+
+    var rewritten = written;
+    // A coarse clock shows the rewrite only from its next tick on.
+    while (rewritten.ctime.nanoseconds == written.ctime.nanoseconds) {
+        try createTmpFile(path, repriced_row);
+        const f = try Io.Dir.openFileAbsolute(io, path, .{});
+        defer f.close(io);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = written.mtime } });
+        rewritten = try f.stat(io);
+    }
+    try std.testing.expectEqual(written.size, rewritten.size);
+    try std.testing.expectEqual(written.mtime, rewritten.mtime);
+    const second = try scanKnown(alloc, tree, now, first.files);
+    try std.testing.expectApproxEqAbs(0.36, second.scan.today_cost, 1e-12);
+}
+
+test "a full scan rereads a file that a diff read only the tail of" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    const path = try tree.path("projects/p/s.jsonl");
+
+    try createTmpFile(path, repriced_row ++ reuse_row);
+    const ctime = (try Io.Dir.cwd().statFile(io, path, .{})).ctime;
+    const now = ctime.toMilliseconds() + 1000;
+    const now_s = @divFloor(now, 1000);
+    // The cached row predates a rewrite that left the same change time.
+    const cached = CacheResult{
+        .scan = .{ .today_cost = 0.30 },
+        .files = &.{.{ .path = path, .file_size = reuse_row.len, .ctime_ns = @intCast(ctime.nanoseconds), .lifetime_cost = 0.30, .parsed_size = reuse_row.len, .snapshots = &.{.{ .timestamp_ms = 1, .cost = 0.30, .last_cost = 0.30 }} }},
+        .write_time_s = now_s,
+        .last_full_scan_s = now_s,
+        .day_start_ms = 0,
+    };
+    const diffed = diffScan(alloc, cached, now, now_s, 0, try tree.path(cache_name)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(0.60, diffed.scan.today_cost, 1e-12);
+    const full = try scanKnown(alloc, tree, now, diffed.files);
+    try std.testing.expectApproxEqAbs(0.66, full.scan.today_cost, 1e-12);
+    // A filesystem without change times reports zero, which must not match either.
+    try std.testing.expectEqual(null, reuseIndex(diffed.files, .{ .path = path, .size = diffed.files[0].file_size }));
+}
+
+test "a full scan keeps only an index that settled before the previous scan's second" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    const path = try tree.path("projects/p/s.jsonl");
+
+    try createTmpFile(path, reuse_row);
+    const changed = (try Io.Dir.cwd().statFile(io, path, .{})).ctime.toMilliseconds();
+    for ([_]i64{ 0, 1000 }, [_]f64{ 0.30, 5 }) |elapsed, expected| {
+        const first = try scanKnown(alloc, tree, changed + elapsed, &.{});
+        // A cost the log cannot produce shows whether its cached rows were used.
+        const known = try alloc.dupe(CachedFileEntry, first.files);
+        known[0].snapshots = &.{.{ .timestamp_ms = 1, .cost = 5, .last_cost = 5 }};
+        const next = try scanKnown(alloc, tree, changed + 2000, known);
+        try std.testing.expectApproxEqAbs(expected, next.scan.today_cost, 1e-12);
+    }
+}
+
+test "a full scan drops the index of a file it can no longer read" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+    var tree = try TestTree.init(alloc);
+    defer tree.deinit();
+    try tree.tmp.dir.createDirPath(io, "projects/p");
+    const path = try tree.path("projects/p/s.jsonl");
+
+    try createTmpFile(path, reuse_row);
+    const f = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer f.close(io);
+    const permissions = (try f.stat(io)).permissions;
+    try f.setPermissions(io, .fromMode(0));
+    defer f.setPermissions(io, permissions) catch {};
+    if (Io.Dir.cwd().access(io, path, .{ .read = true })) {
+        return error.SkipZigTest;
+    } else |err| try std.testing.expectEqual(error.AccessDenied, err);
+
+    // Taken after `chmod` so that the change time alone cannot reveal it.
+    const ctime = (try f.stat(io)).ctime;
+    const known = [_]CachedFileEntry{.{ .path = path, .file_size = reuse_row.len, .ctime_ns = @intCast(ctime.nanoseconds), .parsed_size = reuse_row.len, .snapshots = &.{.{ .timestamp_ms = 1, .cost = 5, .last_cost = 5 }} }};
+    const result = try scanKnown(alloc, tree, ctime.toMilliseconds() + 1000, &known);
+    try std.testing.expect(!result.complete);
+    try std.testing.expectEqual(0, result.files.len);
 }
 
 test "scanTranscripts picks up a new session file before either cache TTL expires" {
