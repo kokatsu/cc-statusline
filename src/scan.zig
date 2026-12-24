@@ -89,7 +89,7 @@ pub const CostCheckpoint = struct {
     totalDuration: i64,
 
     pub fn parse(allocator: mem.Allocator, line: []const u8, id: []const u8) ?CostCheckpoint {
-        if (mem.find(u8, line, "\"cost-state\"") == null) return null;
+        if (!containsMarker(line, "\"cost-state\"", '-')) return null;
         const Row = struct { type: []const u8, sessionId: []const u8, startTime: i64, totalCostUSD: f64, totalDuration: i64 };
         const row = std.json.parseFromSlice(Row, allocator, line, .{ .ignore_unknown_fields = true }) catch return null;
         defer row.deinit();
@@ -379,7 +379,7 @@ fn parseJsonlReader(allocator: mem.Allocator, reader: *Io.Reader, entries: anyty
             if (CostCheckpoint.parse(allocator, line, entries.id)) |c| {
                 if (c.startTime > 0 and c.totalDuration >= 0 and c.totalCostUSD >= 0) try entries.starts.put(allocator, c.startTime, {});
             }
-        } else if (mem.find(u8, line, usage_marker) != null) {
+        } else if (containsMarker(line, usage_marker, '_')) {
             if (parseJsonlLine(line) catch null) |entry| try entries.append(allocator, entry);
         }
         parsed += @intCast(line.len);
@@ -390,6 +390,17 @@ fn parseJsonlReader(allocator: mem.Allocator, reader: *Io.Reader, entries: anyty
         if (@TypeOf(entries) == *OpeningSearch) entries.checkV2Boundary(parsed);
         if (!has_newline) return parsed;
     }
+}
+
+/// `mem.find` compares a long line one byte at a time, whereas a single-byte
+/// search is vectorized, so this checks only where `rare` occurs.
+fn containsMarker(line: []const u8, comptime marker: []const u8, comptime rare: u8) bool {
+    const lead = comptime mem.findScalar(u8, marker, rare).?;
+    var pos: usize = lead;
+    while (mem.findScalarPos(u8, line, pos, rare)) |at| : (pos = at + 1) {
+        if (mem.startsWith(u8, line[at - lead ..], marker)) return true;
+    }
+    return false;
 }
 
 /// Hand-rolled SAX-style scanner for Claude transcript JSONL. Replaces
@@ -2636,6 +2647,18 @@ test "diffScan counts a replay of old history once" {
 }
 
 // --- parseJsonlContent fast mode ---
+
+test "a cost checkpoint is recognized wherever its type key sits" {
+    const rows = [_][]const u8{
+        \\{"type":"cost-state","sessionId":"s","startTime":1000,"totalCostUSD":1,"totalDuration":100}
+        ,
+        \\{"sessionId":"s","type":"cost-state","startTime":1000,"totalCostUSD":1,"totalDuration":100}
+    };
+    for (rows) |row| {
+        const c = CostCheckpoint.parse(std.testing.allocator, row, "s") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(i64, 1000), c.startTime);
+    }
+}
 
 test "parseJsonlContent parses speed fast" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
