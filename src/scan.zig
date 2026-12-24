@@ -1669,6 +1669,10 @@ fn prepareDiff(allocator: mem.Allocator, cached: CacheResult, now_ms: i64, now_s
 fn aggregate(allocator: mem.Allocator, files: []CachedFileEntry, now_ms: i64, day_start_ms: i64, resets_at_ms: ?i64, timer: *PhaseTimer) !ScanResult {
     var winners: std.AutoArrayHashMapUnmanaged(u64, Snapshot) = .empty;
     var unique: std.ArrayList(Snapshot) = .empty;
+    var row_count: usize = 0;
+    for (files) |file| row_count += (file.snapshots orelse return error.MissingIndex).len;
+    try winners.ensureTotalCapacity(allocator, row_count);
+    try unique.ensureTotalCapacity(allocator, row_count);
     // Keep floating-point summation independent of directory enumeration order.
     mem.sort(CachedFileEntry, files, {}, struct {
         fn byPath(_: void, a: CachedFileEntry, b: CachedFileEntry) bool {
